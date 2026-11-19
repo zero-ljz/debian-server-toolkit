@@ -64,13 +64,14 @@ bash ccc.sh create_proxy proxy.example.com http://example.com:8080
 
 ```bash
 bash ccc.sh create_ssl proxy.example.com
+# 默认将 HTTP 请求以 301 跳转到 HTTPS（ACME 验证路径除外）
 bash ccc.sh enable_https proxy.example.com
 
-# 可选：同时将 HTTP 请求以 301 跳转到 HTTPS
-bash ccc.sh enable_https proxy.example.com --redirect
+# 可选：保留 HTTP 直接访问，同时取消已有跳转
+bash ccc.sh enable_https proxy.example.com --no-redirect
 ```
 
-`enable_https` 修改 `/etc/nginx/conf.d/域名.conf`，适用于 `create_proxy` 生成的单个 `server` 配置。它检查 `/var/ssl/` 中的证书和私钥是否存在且非空，启用模板中的 IPv4、IPv6 TLS 监听、证书配置及可选跳转块；旧版模板缺少 `listen [::]:443 ssl;` 时会自动补齐。已启用的配置可重复执行，不会重复添加指令，省略 `--redirect` 也不会取消已有跳转。
+`enable_https` 修改 `/etc/nginx/conf.d/域名.conf`，适用于 `create_proxy` 生成的单个 `server` 配置。它检查 `/var/ssl/` 中的证书和私钥是否存在且非空，启用模板中的 IPv4、IPv6 TLS 监听及证书配置，默认开启 HTTP 到 HTTPS 的 301 跳转。传入 `--no-redirect` 会关闭跳转，再次省略该参数执行则重新开启。跳转只作用于 `location /`，`/.well-known/acme-challenge/` 保持 HTTP 直接访问，便于证书续签。旧版模板的跳转块会移入 `location /`，缺少 `listen [::]:443 ssl;` 时会自动补齐；重复执行不会重复添加指令。
 
 修改前会保留 `.conf.bak.随机后缀` 备份，执行 `nginx -t` 通过后才重载；写入、校验或重载失败时恢复原配置。优先使用正在运行的 `nginx1` 容器，否则使用宿主机 Nginx。修改过模板结构的自定义配置可能被拒绝，需要手动处理。
 

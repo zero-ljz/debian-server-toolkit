@@ -308,17 +308,30 @@ shift
         self.setup_certificate()
         self.run_function("create_proxy", "example.com", "8000")
         template = config.read_text()
+        redirect_block = ("        # if ($scheme = http ) {\n"
+                          "        #     return 301 https://$host$request_uri;\n"
+                          "        # }\n")
+        acme_location = template[template.index("    location /.well-known/acme-challenge/ {"):
+                                 template.index("    location / {")]
         for legacy in (False, True):
             for enabled in (False, True):
                 with self.subTest(legacy=legacy, enabled=enabled):
                     contents = template
                     if legacy:
                         contents = contents.replace("    # listen [::]:443 ssl;\n", "")
+                        # Old templates placed the redirect above the TLS settings.
+                        contents = contents.replace(redirect_block + "\n", "")
+                        contents = contents.replace("    # SSL/TLS 配置\n",
+                                                    redirect_block.replace("        #", "    #") +
+                                                    "\n    # SSL/TLS 配置\n")
                     if enabled:
                         contents = contents.replace("# listen 443 ssl;", "listen 443 ssl;")
                         contents = contents.replace("# ssl_", "ssl_")
+                        contents = contents.replace("# if ($scheme", "if ($scheme")
+                        contents = contents.replace("#     return 301", "    return 301")
+                        contents = contents.replace("# }", "}")
                     config.write_text(contents)
-                    self.run_function("enable_https", "example.com", "--redirect")
+                    self.run_function("enable_https", "example.com")
                     first = config.read_text()
                     self.run_function("enable_https", "example.com")
                     self.assertEqual(config.read_text(), first)
@@ -326,6 +339,56 @@ shift
                     self.assertEqual(lines.count("listen 443 ssl;"), 1)
                     self.assertEqual(lines.count("listen [::]:443 ssl;"), 1)
                     self.assertEqual(lines.count("return 301 https://$host$request_uri;"), 1)
+                    self.assertGreater(first.index("if ($scheme = http ) {"),
+                                       first.index("    location / {"))
+                    self.assertIn(acme_location, first)
+
+    def test_enable_https_no_redirect_disables_and_default_reenables_redirect(self):
+        config = self.proxy_config()
+        self.setup_certificate()
+        self.run_function("create_proxy", "example.com", "8000")
+        template = config.read_text()
+        for backend in ("host", "docker"):
+            with self.subTest(backend=backend):
+                self.state["nginx_backend"] = backend
+                config.write_text(template)
+                self.run_function("enable_https", "example.com", "--no-redirect")
+                disabled = config.read_text()
+                lines = [line.strip() for line in disabled.splitlines()]
+                self.assertIn("listen 443 ssl;", lines)
+                self.assertIn("listen [::]:443 ssl;", lines)
+                self.assertNotIn("return 301 https://$host$request_uri;", lines)
+                self.assertIn("#     return 301 https://$host$request_uri;", lines)
+                self.run_function("enable_https", "example.com", "--no-redirect")
+                self.assertEqual(config.read_text(), disabled)
+                self.run_function("enable_https", "example.com")
+                self.assertIn("return 301 https://$host$request_uri;",
+                              [line.strip() for line in config.read_text().splitlines()])
+                self.run_function("enable_https", "example.com", "--no-redirect")
+                self.assertEqual(config.read_text(), disabled)
+
+    def test_enable_https_rejects_unsupported_options_before_changing_config(self):
+        config = self.proxy_config()
+        original = "# existing site\n"
+        config.write_text(original)
+        for args in (("--redirect",), ("--unknown",), ("--no-redirect", "extra")):
+            with self.subTest(args=args):
+                self.run_function("enable_https", "example.com", *args, success=False)
+                self.assertEqual(config.read_text(), original)
+        self.assertEqual(self.calls(), [])
+
+    def test_enable_https_rejects_incomplete_redirect_block_without_changes(self):
+        config = self.proxy_config()
+        self.setup_certificate()
+        self.run_function("create_proxy", "example.com", "8000")
+        original = config.read_text().replace("        # }\n", "")
+        calls = self.nginx_calls()
+        for args in ((), ("--no-redirect",)):
+            with self.subTest(args=args):
+                config.write_text(original)
+                self.run_function("enable_https", "example.com", *args, success=False)
+                self.assertEqual(config.read_text(), original)
+        self.assertEqual(self.nginx_calls(), calls)
 
     def test_enable_https_validation_failure_restores_legacy_template(self):
         config = self.proxy_config()

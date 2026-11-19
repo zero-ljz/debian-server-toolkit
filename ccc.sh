@@ -485,7 +485,7 @@ create_ssl() (
     if ! grep -Fxq -- "$cron_job" <<< "$cron_contents"; then
         printf '%s\n%s\n' "$cron_contents" "$cron_job" | sudo crontab - || return 1
     fi
-    log "Certificate installed and Nginx reloaded. Enable HTTPS: bash \"${current_script}\" enable_https ${domain_name} [--redirect]"
+    log "Certificate installed and Nginx reloaded. Enable HTTPS: bash \"${current_script}\" enable_https ${domain_name} [--no-redirect]"
 )
 
 create_proxy(){
@@ -566,10 +566,6 @@ server {
     access_log /var/log/nginx/${domain_name}.access.log;
     error_log /var/log/nginx/${domain_name}.error.log;
 
-    # if (\$scheme = http ) {
-    #     return 301 https://\$host\$request_uri;
-    # }
-
     # SSL/TLS 配置
     # listen 443 ssl;
     # listen [::]:443 ssl;
@@ -584,6 +580,10 @@ server {
     }
 
     location / {
+        # if (\$scheme = http ) {
+        #     return 301 https://\$host\$request_uri;
+        # }
+
         # 设置代理缓存
         #proxy_cache my_cache;
         #proxy_cache_valid 200 10m;
@@ -661,12 +661,12 @@ EOF
 enable_https(){
     if [ "$1" = "-d" ] || [ "$1" = "--declare" ]; then declare -f ${FUNCNAME}; return; fi
     if [ "$1" = "-h" ] || [ "$1" = "--help" ]; then
-        log "Usage: ${FUNCNAME} domain_name [--redirect]"
-        log "Enable HTTPS in a create_proxy config; --redirect also redirects HTTP to HTTPS."
+        log "Usage: ${FUNCNAME} domain_name [--no-redirect]"
+        log "Enable HTTPS and redirect HTTP to HTTPS by default; --no-redirect disables the redirect."
         return
     fi
-    if [ "$#" -lt 1 ] || [ "$#" -gt 2 ] || { [ "$#" -eq 2 ] && [ "$2" != "--redirect" ]; }; then
-        log "Usage: ${FUNCNAME} domain_name [--redirect]"
+    if [ "$#" -lt 1 ] || [ "$#" -gt 2 ] || { [ "$#" -eq 2 ] && [ "$2" != "--no-redirect" ]; }; then
+        log "Usage: ${FUNCNAME} domain_name [--no-redirect]"
         return 1
     fi
 
@@ -678,8 +678,8 @@ enable_https(){
     local config_file="/etc/nginx/conf.d/${domain_name}.conf"
     local certificate="/var/ssl/${domain_name}.fullchain.crt"
     local private_key="/var/ssl/${domain_name}.key"
-    local redirect=0
-    [ "${2:-}" = "--redirect" ] && redirect=1
+    local redirect=1
+    [ "${2:-}" = "--no-redirect" ] && redirect=0
 
     if ! sudo test -f "$config_file"; then
         log "ERROR: Config not found: ${config_file}"
@@ -703,7 +703,8 @@ enable_https(){
 
     local temp_file backup_file
     temp_file=$(mktemp) || return 1
-    # 处理模板中的 TLS 配置和完整的三行跳转块；旧模板补齐 IPv6 监听。
+    # 处理 TLS 和完整的三行跳转块；跳转统一放入 location /，保留 HTTP ACME 验证。
+    # 兼容旧模板中 server 层的跳转块，并补齐 IPv6 监听。
     # 缺少模板项或包含多个 server 块时拒绝修改，避免误改自定义配置。
     if ! sudo awk -v domain="$domain_name" -v redirect="$redirect" '
         function clean(line) {
@@ -741,20 +742,26 @@ enable_https(){
                 seen["listen [::]:443 ssl;"]++
                 next
             }
-            if (redirect && line == "if ($scheme = http ) {") {
+            if (line == "if ($scheme = http ) {") {
                 redirects++
-                print uncomment($0)
                 if ((getline action) != 1 || clean(action) != "return 301 https://$host$request_uri;") exit 1
                 if ((getline closing) != 1 || clean(closing) != "}") exit 1
-                print uncomment(action)
-                print uncomment(closing)
+                next
+            }
+            if (line == "location / {") {
+                locations++
+                print
+                prefix = redirect ? "        " : "        # "
+                print prefix "if ($scheme = http ) {"
+                print prefix "    return 301 https://$host$request_uri;"
+                print prefix "}"
                 next
             }
             print
         }
         END {
             for (setting in settings) if (seen[setting] != 1) exit 1
-            if (servers != 1 || names != 1 || (redirect && redirects != 1)) exit 1
+            if (servers != 1 || names != 1 || locations != 1 || redirects != 1) exit 1
         }
     ' "$config_file" "$config_file" > "$temp_file"; then
         rm -f -- "$temp_file"
