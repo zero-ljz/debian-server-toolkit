@@ -14,10 +14,10 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@v4
 
-      - name: Install ShellCheck
+      - name: Install test tools
         run: |
           sudo apt-get update
-          sudo apt-get install --yes shellcheck
+          sudo apt-get install --yes shellcheck nginx
 
       - name: Check Bash syntax
         run: bash -n ccc.sh
@@ -25,5 +25,5 @@ jobs:
       - name: Run ShellCheck
         run: shellcheck --severity=error ccc.sh
 
-      - name: Test deployment and certificate failure paths
+      - name: Run regression tests
         run: python3 -m unittest discover -s tests -v

@@ -360,18 +360,42 @@ _valid_domain_name(){
     [[ ${#domain} -le 253 && "$domain" =~ ^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*$ ]]
 }
 
+_valid_www_domain(){
+    if [[ "$1" == [wW][wW][wW].* ]] || ! _valid_domain_name "www.$1"; then
+        log "ERROR: --www requires a primary domain without a www. prefix and room for that prefix."
+        return 1
+    fi
+}
+
+_certificate_covers_domains(){
+    local certificate="$1" domain
+    shift
+    for domain in "$@"; do
+        # x509 -checkhost 在不匹配时仍可能返回 0；verify 会正确返回失败。
+        sudo openssl verify -verify_hostname "$domain" -partial_chain \
+            -trusted "$certificate" "$certificate" >/dev/null 2>&1 || return 1
+    done
+}
+
 create_ssl() (
     if [ "$1" = "-d" ] || [ "$1" = "--declare" ]; then declare -f ${FUNCNAME}; return; fi
     if [ "$1" = "-h" ] || [ "$1" = "--help" ]; then
-        log "Usage: ${FUNCNAME} domain_name"
+        log "Usage: ${FUNCNAME} domain_name [--www]"
+        log "--www includes www.domain_name; existing www certificate coverage is preserved on renewal."
         return
     fi
 
-    if [ "$#" -ne 1 ] || ! _valid_domain_name "$1"; then
-        log "ERROR: Provide one valid domain name."
+    if [ "$#" -lt 1 ] || [ "$#" -gt 2 ] || ! _valid_domain_name "$1" ||
+        { [ "$#" -eq 2 ] && [ "$2" != "--www" ]; }; then
+        log "Usage: ${FUNCNAME} domain_name [--www]"
         return 1
     fi
     local domain_name="$1"
+    local www=0
+    if [ "${2:-}" = "--www" ]; then
+        _valid_www_domain "$domain_name" || return 1
+        www=1
+    fi
     local acme_dir="/var/www/challenges/${domain_name}/"
     local current_script
     current_script=$(readlink -f "${BASH_SOURCE[0]}") || return 1
@@ -381,8 +405,25 @@ create_ssl() (
     local DOMAIN_FULLCHAIN_CRT="$SSL_DIR/${domain_name}.fullchain.crt"
     local DOMAIN_CSR="$SSL_DIR/${domain_name}.csr"
 
+    # 读取 SAN 而非校验证书有效期，过期证书也不能在续期时丢失 www。
+    local existing_san
+    if sudo test -s "$DOMAIN_FULLCHAIN_CRT" &&
+        existing_san=$(sudo openssl x509 -noout -ext subjectAltName -in "$DOMAIN_FULLCHAIN_CRT" 2>/dev/null); then
+        if printf '%s\n' "$existing_san" | tr ', \t\r\n' '\n' | grep -Fxiq -- "DNS:www.${domain_name}"; then
+            www=1
+        fi
+    fi
+    local -a domains=("$domain_name")
+    local subject_alt_name="DNS:${domain_name}"
+    if [ "$www" -eq 1 ]; then
+        _valid_www_domain "$domain_name" || return 1
+        domains+=("www.${domain_name}")
+        subject_alt_name+=",DNS:www.${domain_name}"
+    fi
+
     if [ "${CRON_EXECUTION:-}" = "1" ] && sudo test -s "$DOMAIN_FULLCHAIN_CRT" &&
-        sudo openssl x509 -checkend 2592000 -noout -in "$DOMAIN_FULLCHAIN_CRT" >/dev/null 2>&1; then
+        sudo openssl x509 -checkend 2592000 -noout -in "$DOMAIN_FULLCHAIN_CRT" >/dev/null 2>&1 &&
+        _certificate_covers_domains "$DOMAIN_FULLCHAIN_CRT" "${domains[@]}"; then
         return 0
     fi
 
@@ -420,7 +461,7 @@ create_ssl() (
 
     log "Generate CSR..."
     sudo openssl req -new -sha256 -key "$DOMAIN_KEY" -subj "/" \
-        -addext "subjectAltName=DNS:${domain_name}" -out "$work_dir/domain.csr" || return 1
+        -addext "subjectAltName=${subject_alt_name}" -out "$work_dir/domain.csr" || return 1
     sudo install -m 0644 "$work_dir/domain.csr" "$DOMAIN_CSR" || return 1
     if ! sudo wget --quiet -O "$ACME_TINY" https://raw.githubusercontent.com/diafygi/acme-tiny/master/acme_tiny.py; then
         log "ERROR: ACME client download failed; no client executed."
@@ -436,9 +477,10 @@ create_ssl() (
         return 1
     fi
     sudo openssl x509 -checkend 0 -noout -in "$TMP_FULLCHAIN_CRT" >/dev/null || return 1
-    # x509 -checkhost 在域名不匹配时仍可能返回 0；verify 会正确返回失败。
-    sudo openssl verify -verify_hostname "$domain_name" -partial_chain \
-        -trusted "$TMP_FULLCHAIN_CRT" "$TMP_FULLCHAIN_CRT" >/dev/null || return 1
+    if ! _certificate_covers_domains "$TMP_FULLCHAIN_CRT" "${domains[@]}"; then
+        log "ERROR: Certificate does not cover all requested domains or is invalid; existing certificate preserved."
+        return 1
+    fi
     local cert_public_key domain_public_key
     cert_public_key=$(sudo openssl x509 -pubkey -noout -in "$TMP_FULLCHAIN_CRT") || return 1
     domain_public_key=$(sudo openssl pkey -pubout -in "$DOMAIN_KEY") || return 1
@@ -473,8 +515,10 @@ create_ssl() (
         log "ERROR: Certificate installed, but cron cannot use a script path containing a newline or %."
         return 1
     fi
-    local cron_job cron_contents
+    local cron_job cron_contents updated_cron
     printf -v cron_job '15 3 * * * CRON_EXECUTION=1 bash %q create_ssl %q' "$current_script" "$domain_name"
+    [ "$www" -eq 1 ] && cron_job+=" --www"
+    cron_job+=" # ccc:ssl ${domain_name}"
     if ! cron_contents=$(sudo sh -c 'LC_ALL=C crontab -l 2>"$1"' sh "$work_dir/cron.err"); then
         if ! sudo grep -q '^no crontab for ' "$work_dir/cron.err"; then
             log "ERROR: Certificate installed, but the existing crontab could not be read; no cron changes made."
@@ -482,8 +526,19 @@ create_ssl() (
         fi
         cron_contents=""
     fi
-    if ! grep -Fxq -- "$cron_job" <<< "$cron_contents"; then
-        printf '%s\n%s\n' "$cron_contents" "$cron_job" | sudo crontab - || return 1
+    # 按主域名替换本工具的任务，兼容旧版无标记的每日任务及脚本路径变更。
+    updated_cron=$(printf '%s\n' "$cron_contents" | awk -v domain="$domain_name" '
+        function ends_with(line, suffix) {
+            return length(line) >= length(suffix) && substr(line, length(line) - length(suffix) + 1) == suffix
+        }
+        ends_with($0, " # ccc:ssl " domain) { next }
+        index($0, "15 3 * * * CRON_EXECUTION=1 bash ") == 1 &&
+            (ends_with($0, " create_ssl " domain) || ends_with($0, " create_ssl " domain " --www")) { next }
+        { print }
+    ') || return 1
+    updated_cron="${updated_cron:+${updated_cron}$'\n'}${cron_job}"
+    if [ "$updated_cron" != "$cron_contents" ]; then
+        printf '%s\n' "$updated_cron" | sudo crontab - || return 1
     fi
     log "Certificate installed and Nginx reloaded. Enable HTTPS: bash \"${current_script}\" enable_https ${domain_name} [--no-redirect]"
 )
@@ -491,19 +546,26 @@ create_ssl() (
 create_proxy(){
     if [ "$1" = "-d" ] || [ "$1" = "--declare" ]; then declare -f ${FUNCNAME}; return; fi
     if [ "$1" = "-h" ] || [ "$1" = "--help" ]; then 
-        log "Usage: ${FUNCNAME} domain_name local_port|upstream_url"
+        log "Usage: ${FUNCNAME} domain_name local_port|upstream_url [--www]"
         log "Examples: ${FUNCNAME} proxy.example.com 1234 | ${FUNCNAME} proxy.example.com https://example.com"
         log "Upstream: http(s)://hostname[:port] (no path); bare hostnames default to HTTPS."
+        log "--www adds www.domain_name and redirects it to domain_name with HTTP 301."
         return
     fi
 
-    if [ "$#" -ne 2 ] || [ -z "$1" ] || [ -z "$2" ]; then
-        log "Usage: ${FUNCNAME} domain_name local_port|upstream_url"
+    if [ "$#" -lt 2 ] || [ "$#" -gt 3 ] || ! _valid_domain_name "$1" || [ -z "$2" ] ||
+        { [ "$#" -eq 3 ] && [ "$3" != "--www" ]; }; then
+        log "Usage: ${FUNCNAME} domain_name local_port|upstream_url [--www]"
         return 1
     fi
 
     local domain_name="$1"
     local target="$2"
+    local www=0
+    if [ "${3:-}" = "--www" ]; then
+        _valid_www_domain "$domain_name" || return 1
+        www=1
+    fi
     local upstream_url upstream_host upstream_port
     local proxy_host='$host'
     local proxy_ssl_config=""
@@ -557,6 +619,7 @@ create_proxy(){
 #include upstream.conf;
 
 # 定义反向代理
+# ccc:proxy ${domain_name}
 server {
     listen 80;
     listen  [::]:80;
@@ -626,6 +689,32 @@ server {
 
 EOF
 
+    if [ "$www" -eq 1 ]; then
+        cat >>"${domain_name}.conf" <<EOF || return 1
+# ccc:www ${domain_name}
+server {
+    listen 80;
+    listen [::]:80;
+    server_name www.${domain_name};
+
+    # listen 443 ssl;
+    # listen [::]:443 ssl;
+    # ssl_certificate /var/ssl/${domain_name}.fullchain.crt;
+    # ssl_certificate_key /var/ssl/${domain_name}.key;
+    # ssl_protocols TLSv1.2 TLSv1.3;
+
+    location /.well-known/acme-challenge/ {
+        alias /var/www/challenges/${domain_name}/;
+        try_files \$uri =404;
+    }
+
+    location / {
+        return 301 http://${domain_name}\$request_uri;
+    }
+}
+EOF
+    fi
+
     if ! sudo test "./${domain_name}.conf" -ef "$config_file"; then
         sudo cp -- "./${domain_name}.conf" "$config_file" || return 1
     fi
@@ -663,6 +752,7 @@ enable_https(){
     if [ "$1" = "-h" ] || [ "$1" = "--help" ]; then
         log "Usage: ${FUNCNAME} domain_name [--no-redirect]"
         log "Enable HTTPS and redirect HTTP to HTTPS by default; --no-redirect disables the redirect."
+        log "For --www sites, www always redirects to the primary domain; --no-redirect preserves the request scheme."
         return
     fi
     if [ "$#" -lt 1 ] || [ "$#" -gt 2 ] || { [ "$#" -eq 2 ] && [ "$2" != "--no-redirect" ]; }; then
@@ -671,7 +761,7 @@ enable_https(){
     fi
 
     local domain_name="$1"
-    if [[ ! "$domain_name" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ ]]; then
+    if ! _valid_domain_name "$domain_name"; then
         log "ERROR: Invalid domain name."
         return 1
     fi
@@ -705,7 +795,7 @@ enable_https(){
     temp_file=$(mktemp) || return 1
     # 处理 TLS 和完整的三行跳转块；跳转统一放入 location /，保留 HTTP ACME 验证。
     # 兼容旧模板中 server 层的跳转块，并补齐 IPv6 监听。
-    # 缺少模板项或包含多个 server 块时拒绝修改，避免误改自定义配置。
+    # 兼容旧的单 server 模板；双 server 配置必须带主站及 www 标记。
     if ! sudo awk -v domain="$domain_name" -v redirect="$redirect" '
         function clean(line) {
             sub(/^[[:space:]]*#[[:space:]]*/, "", line)
@@ -725,47 +815,98 @@ enable_https(){
             settings["ssl_protocols TLSv1.2 TLSv1.3;"] = 1
         }
         FNR == NR {
-            if (clean($0) == "listen [::]:443 ssl;") ipv6++
+            if (clean($0) == "server {") first_server++
+            if (clean($0) == "listen [::]:443 ssl;") ipv6[first_server]++
             next
         }
         {
             line = clean($0)
-            if (line == "server {") servers++
-            if (line == "server_name " domain ";") names++
+            if (line == "ccc:proxy " domain || line == "ccc:www " domain) {
+                if (pending != "") exit 1
+                pending = line
+                print "# " line
+                next
+            }
+            if (pending != "" && line != "server {") exit 1
+            if (line == "server {") {
+                servers++
+                if (servers > 2) exit 1
+                markers[servers] = pending
+                pending = ""
+            }
+            if (line ~ /^server_name /) {
+                expected = servers == 1 ? domain : "www." domain
+                if (line != "server_name " expected ";") exit 1
+                names[servers]++
+            }
             if (line in settings) {
-                seen[line]++
+                seen[servers, line]++
                 $0 = uncomment($0)
             }
-            if (line == "listen 443 ssl;" && !ipv6) {
+            if (line == "listen 443 ssl;" && !ipv6[servers]) {
                 print $0
                 print "    listen [::]:443 ssl;"
-                seen["listen [::]:443 ssl;"]++
+                seen[servers, "listen [::]:443 ssl;"]++
                 next
             }
             if (line == "if ($scheme = http ) {") {
+                if (servers != 1) exit 1
                 redirects++
                 if ((getline action) != 1 || clean(action) != "return 301 https://$host$request_uri;") exit 1
                 if ((getline closing) != 1 || clean(closing) != "}") exit 1
                 next
             }
+            if (servers == 2 && line ~ /^return /) exit 1
+            if (line == "location /.well-known/acme-challenge/ {") challenges[servers]++
+            if (line == "alias /var/www/challenges/" domain "/;") aliases[servers]++
             if (line == "location / {") {
-                locations++
+                locations[servers]++
                 print
-                prefix = redirect ? "        " : "        # "
-                print prefix "if ($scheme = http ) {"
-                print prefix "    return 301 https://$host$request_uri;"
-                print prefix "}"
+                if (servers == 1) {
+                    prefix = redirect ? "        " : "        # "
+                    print prefix "if ($scheme = http ) {"
+                    print prefix "    return 301 https://$host$request_uri;"
+                    print prefix "}"
+                } else {
+                    # www 只允许 location / 内的完整跳转块，避免拦截 ACME。
+                    if ((getline action) != 1) exit 1
+                    action = clean(action)
+                    if (action != "return 301 http://" domain "$request_uri;" &&
+                        action != "return 301 https://" domain "$request_uri;" &&
+                        action != "return 301 $scheme://" domain "$request_uri;") exit 1
+                    if ((getline closing) != 1 || clean(closing) != "}") exit 1
+                    www_redirects++
+                    print "        return 301 " (redirect ? "https" : "$scheme") "://" domain "$request_uri;"
+                    print closing
+                }
                 next
             }
             print
         }
         END {
-            for (setting in settings) if (seen[setting] != 1) exit 1
-            if (servers != 1 || names != 1 || locations != 1 || redirects != 1) exit 1
+            if (servers < 1 || servers > 2 || redirects != 1 || pending != "") exit 1
+            if (servers == 1 && markers[1] != "" && markers[1] != "ccc:proxy " domain) exit 1
+            if (servers == 2 && (markers[1] != "ccc:proxy " domain ||
+                                markers[2] != "ccc:www " domain || www_redirects != 1)) exit 1
+            for (server = 1; server <= servers; server++) {
+                for (setting in settings) if (seen[server, setting] != 1) exit 1
+                if (names[server] != 1 || locations[server] != 1) exit 1
+                if (servers == 2 && (challenges[server] != 1 || aliases[server] != 1)) exit 1
+            }
         }
     ' "$config_file" "$config_file" > "$temp_file"; then
         rm -f -- "$temp_file"
         log "ERROR: Config does not match the create_proxy HTTPS template; no changes made."
+        return 1
+    fi
+
+    local -a domains=("$domain_name")
+    if grep -Fxq -- "# ccc:www ${domain_name}" "$temp_file"; then
+        domains+=("www.${domain_name}")
+    fi
+    if ! _certificate_covers_domains "$certificate" "${domains[@]}"; then
+        rm -f -- "$temp_file"
+        log "ERROR: Certificate is invalid or does not cover all site domains. Run create_ssl ${domain_name} with --www for a www site."
         return 1
     fi
 

@@ -54,9 +54,14 @@ bash ccc.sh create_proxy proxy.example.com https://example.com
 
 # 也支持 HTTP 和自定义上游端口
 bash ccc.sh create_proxy proxy.example.com http://example.com:8080
+
+# 可选：同时接收 www，并以 301 跳转到指定主域名
+bash ccc.sh create_proxy example.com 1234 --www
 ```
 
 直接填写远程域名（如 `example.com`）时默认使用 HTTPS。远程地址仅支持主机名和可选端口，不支持路径、查询参数或账号密码；末尾的 `/` 会被移除，以保留原始请求路径。自定义端口会包含在上游 Host 中，TLS SNI 始终只使用主机名。
+
+默认不增加 `www`。传入 `--www` 时，在同一站点配置文件内生成独立的 `www.主域名` 跳转块，保留请求路径和查询参数；主域名就是第一个参数，不推断注册域名。已带 `www.` 前缀的域名不能再使用 `--www`。该选项同时适用于本地端口和远程上游。
 
 `create_proxy` 覆盖已有站点配置前会保留 `.conf.bak.随机后缀` 备份。检测到的宿主机 Nginx 和 `nginx1` 容器都通过 `nginx -t` 后才重载；任一校验失败时恢复原配置，首次创建则移除新配置，并返回非零状态。
 
@@ -71,11 +76,27 @@ bash ccc.sh enable_https proxy.example.com
 bash ccc.sh enable_https proxy.example.com --no-redirect
 ```
 
-`enable_https` 修改 `/etc/nginx/conf.d/域名.conf`，适用于 `create_proxy` 生成的单个 `server` 配置。它检查 `/var/ssl/` 中的证书和私钥是否存在且非空，启用模板中的 IPv4、IPv6 TLS 监听及证书配置，默认开启 HTTP 到 HTTPS 的 301 跳转。传入 `--no-redirect` 会关闭跳转，再次省略该参数执行则重新开启。跳转只作用于 `location /`，`/.well-known/acme-challenge/` 保持 HTTP 直接访问，便于证书续签。旧版模板的跳转块会移入 `location /`，缺少 `listen [::]:443 ssl;` 时会自动补齐；重复执行不会重复添加指令。
+需要 `www` 时，先将主域名和 `www` 的 DNS 都指向提供此站点的服务器，并确保 HTTP 的 80 端口可访问，再依次执行：
+
+```bash
+bash ccc.sh create_proxy example.com 1234 --www
+bash ccc.sh create_ssl example.com --www
+bash ccc.sh enable_https example.com
+```
+
+`create_ssl --www` 申请同时包含 `example.com` 和 `www.example.com` 的一张证书，继续保存为 `/var/ssl/example.com.fullchain.crt`，使用同名 `.key` 私钥。即使 `www` 仅用于跳转，也必须有覆盖它的证书，因为 HTTPS 握手发生在跳转之前。两个域名共用 `/var/www/challenges/example.com/` 验证目录，任一域名签发失败都会保留原证书，不会退回只签发主域名。
+
+| `www` 站点状态 | 普通请求跳转行为（均为 301） |
+| --- | --- |
+| 尚未开启 HTTPS | `http://www.example.com/a?b=1` → `http://example.com/a?b=1` |
+| `enable_https example.com` | HTTP、HTTPS 的 `www` 请求均直接 → `https://example.com/a?b=1` |
+| `enable_https example.com --no-redirect` | `www` 跳主域名并保留原协议；主域名同时提供 HTTP 和 HTTPS |
+
+`enable_https` 修改 `/etc/nginx/conf.d/域名.conf`，适用于 `create_proxy` 生成的单个 `server` 配置，以及带 `ccc:proxy`、`ccc:www` 标记的双 `server` 配置。它检查 `/var/ssl/` 中的证书和私钥是否存在且非空，并校验证书有效性及全部站点域名的覆盖范围，然后启用 IPv4、IPv6 TLS 监听及证书配置。默认开启 HTTP 到 HTTPS 的 301 跳转；`--no-redirect` 仅关闭协议跳转，仍保留 `www` 到主域名的跳转，再次省略该参数执行则重新开启协议跳转。跳转只作用于 `location /`，两个域名的 `/.well-known/acme-challenge/` 都保持 HTTP 直接访问，便于证书续签。旧版模板的跳转块会移入 `location /`，缺少 `listen [::]:443 ssl;` 时会自动补齐；重复执行不会重复添加指令。
 
 修改前会保留 `.conf.bak.随机后缀` 备份，执行 `nginx -t` 通过后才重载；写入、校验或重载失败时恢复原配置。优先使用正在运行的 `nginx1` 容器，否则使用宿主机 Nginx。修改过模板结构的自定义配置可能被拒绝，需要手动处理。
 
-`create_ssl` 使用 root 创建的私有临时目录下载 ACME 客户端，下载或签发失败立即退出。私钥及 CSR 操作统一通过 `sudo` 执行，签发结果检查有效期、域名及公钥后才替换证书，并检查、重载上述 Nginx。重载失败会恢复旧证书（首次申请则移除未成功加载的新证书），便于下次重试。重载成功后才添加每日 03:15 的检查任务，时间采用服务器时区；剩余有效期超过 30 天时，定时检查跳过申请。脚本需要保留在固定路径，路径不能含换行或 `%`。
+`create_ssl` 使用 root 创建的私有临时目录下载 ACME 客户端，下载或签发失败立即退出。私钥及 CSR 操作统一通过 `sudo` 执行，签发结果检查有效期、全部申请域名及公钥后才替换证书，并检查、重载上述 Nginx。重载失败会恢复旧证书（首次申请则移除未成功加载的新证书），便于下次重试。重载成功后才添加每日 03:15 的检查任务，时间采用服务器时区；仅当剩余有效期超过 30 天且覆盖全部所需域名时，定时检查才跳过申请。已有证书的 SAN 包含 `www.主域名` 时，即使省略 `--www`，后续申请仍保留它，包括对过期证书的续期。定时任务会保留 `--www`，按主域名更新并合并本工具生成的旧任务，不影响其他任务。脚本需要保留在固定路径，路径不能含换行或 `%`。
 
 部分函数提供帮助信息：
 
@@ -163,4 +184,4 @@ python3 -m unittest discover -s tests -v
 
 当前 ShellCheck 仅阻止错误级问题。脚本包含较多历史代码，警告和风格问题应在不改变既有部署行为的前提下逐步处理。
 
-回归测试需要 Linux、Bash、Python 3 和 OpenSSL，使用临时目录及模拟命令检查部署和证书失败路径，不执行真实部署或访问 ACME 服务。`.gitattributes` 固定 Shell 脚本使用 LF，避免 Windows 检出后在 Linux 上出现 CRLF 语法错误。
+回归测试需要 Linux、Bash、Python 3 和 OpenSSL，使用临时目录及模拟命令检查部署和证书失败路径，不执行真实部署或访问 ACME 服务。安装 Nginx 后，还会在本地临时端口验证 HTTP/HTTPS 的 `www` 跳转、路径和查询参数保留、主站代理及两个域名的 ACME 文件访问；未安装 Nginx 时跳过该项，CI 会安装并运行它。`.gitattributes` 固定 Shell 脚本使用 LF，避免 Windows 检出后在 Linux 上出现 CRLF 语法错误。

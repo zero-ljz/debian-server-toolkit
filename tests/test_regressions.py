@@ -1,11 +1,18 @@
 """Behavioral regressions at external-command boundaries; Linux, no root required."""
+import http.client
+import http.server
 import json
 import os
 from pathlib import Path
+import re
 import shutil
+import socket
+import ssl
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 
 REPO = Path(__file__).resolve().parents[1]
@@ -29,6 +36,18 @@ class RegressionTests(unittest.TestCase):
                         "-subj", "/CN=example.com", "-addext", "subjectAltName=DNS:example.com",
                         "-days", str(days), "-out", str(cls.crypto_root / "new.crt")]
             subprocess.run(args, check=True, capture_output=True)
+        for name, days in (("www_old", 1), ("www_new", 90), ("www_only", 90)):
+            domains = "DNS:www.example.com"
+            if name != "www_only":
+                domains = "DNS:example.com," + domains
+            subprocess.run(["openssl", "req", "-x509", "-key", str(cls.crypto_root / "old.key"),
+                            "-subj", "/", "-addext", "subjectAltName=" + domains,
+                            "-days", str(days), "-out", str(cls.crypto_root / (name + ".crt"))],
+                           check=True, capture_output=True)
+        subprocess.run(["openssl", "x509", "-in", str(cls.crypto_root / "www_new.crt"),
+                        "-signkey", str(cls.crypto_root / "old.key"), "-days", "-1",
+                        "-out", str(cls.crypto_root / "www_expired.crt")],
+                       check=True, capture_output=True)
 
     @classmethod
     def tearDownClass(cls):
@@ -81,14 +100,15 @@ shift
         rows = [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
         return [row for row in rows if command is None or row["command"] == command]
 
-    def setup_certificate(self, old=True):
+    def setup_certificate(self, old=True, www=False):
         ssl = self.root / "fs/var/ssl"
         ssl.mkdir(parents=True)
         for target in ("example.com.key", "account.key"):
             shutil.copy(self.crypto_root / "old.key", ssl / target)
         if old:
-            shutil.copy(self.crypto_root / "old.crt", ssl / "example.com.fullchain.crt")
-        shutil.copy(self.crypto_root / "new.crt", self.root / "issued.crt")
+            shutil.copy(self.crypto_root / ("www_old.crt" if www else "old.crt"),
+                        ssl / "example.com.fullchain.crt")
+        shutil.copy(self.crypto_root / ("www_new.crt" if www else "new.crt"), self.root / "issued.crt")
         return ssl / "example.com.fullchain.crt"
 
     def assert_no_acme_temp(self):
@@ -183,6 +203,13 @@ shift
         self.assertEqual(cert.read_bytes(), before)
         self.assert_no_acme_temp()
 
+    def test_unparseable_previous_certificate_can_be_replaced(self):
+        cert = self.setup_certificate()
+        cert.write_text("damaged certificate\n")
+        self.run_function("create_ssl", "example.com")
+        self.assertEqual(cert.read_bytes(), (self.root / "issued.crt").read_bytes() + b"\n")
+        self.assert_no_acme_temp()
+
     def test_wrong_certificate_hostname_is_rejected(self):
         cert = self.setup_certificate()
         before = cert.read_bytes()
@@ -261,6 +288,94 @@ shift
         self.run_function("create_ssl", "example.com")
         self.assertEqual([call["args"] for call in self.calls("nginx")], [["-t"], ["-s", "reload"]])
 
+    def test_www_arguments_are_validated_before_side_effects(self):
+        long_domain = ".".join(["a" * 63] * 3 + ["b" * 60])
+        for function, middle in (("create_ssl", ()), ("create_proxy", ("8000",))):
+            for domain, options in (("example.com", ("--unknown",)),
+                                    ("example.com", ("--www", "extra")),
+                                    ("www.example.com", ("--www",)),
+                                    ("WWW.example.com", ("--www",)),
+                                    (long_domain, ("--www",)),
+                                    ("../example.com", ()), ("example..com", ())):
+                with self.subTest(function=function, domain=domain, options=options):
+                    self.run_function(function, domain, *middle, *options, success=False)
+        self.assertEqual(self.calls(), [])
+        self.assertFalse((self.root / "example.com.conf").exists())
+
+    def test_www_certificate_upgrades_cron_and_preserves_names_without_flag(self):
+        cert = self.setup_certificate()
+        shutil.copy(self.crypto_root / "www_new.crt", self.root / "issued.crt")
+        other_jobs = ("0 1 * * * existing-backup\n"
+                      "15 3 * * * CRON_EXECUTION=1 bash /old.sh create_ssl other.example.com\n"
+                      "15 3 * * * CRON_EXECUTION=1 bash /old.sh create_ssl myexample.com\n")
+        (self.root / "crontab").write_text(
+            other_jobs + "15 3 * * * CRON_EXECUTION=1 bash /old.sh create_ssl example.com\n"
+            "15 3 * * * CRON_EXECUTION=1 bash /with\\ space.sh create_ssl example.com --www\n")
+        self.run_function("create_ssl", "example.com", "--www")
+        cron = (self.root / "crontab").read_text()
+        self.assertIn(other_jobs, cron)
+        self.assertEqual(cron.count(" create_ssl example.com"), 1)
+        self.assertIn(" create_ssl example.com --www # ccc:ssl example.com\n", cron)
+        self.assertEqual(cert.read_bytes(), (self.root / "issued.crt").read_bytes() + b"\n")
+        self.run_function("create_ssl", "example.com")
+        self.assertEqual((self.root / "crontab").read_text(), cron)
+        csr = subprocess.check_output(["openssl", "req", "-in", str(cert.parent / "example.com.csr"),
+                                       "-text", "-noout"], text=True)
+        self.assertIn("DNS:example.com, DNS:www.example.com", csr)
+        self.assert_no_acme_temp()
+
+    def test_www_issuance_requires_both_names_and_preserves_old_certificate(self):
+        cert = self.setup_certificate()
+        before = cert.read_bytes()
+        for fixture in ("new.crt", "www_only.crt"):
+            with self.subTest(fixture=fixture):
+                shutil.copy(self.crypto_root / fixture, self.root / "issued.crt")
+                self.run_function("create_ssl", "example.com", "--www", success=False)
+                self.assertEqual(cert.read_bytes(), before)
+                self.assertFalse((self.root / "crontab").exists())
+                self.assert_no_acme_temp()
+
+    def test_cron_adds_www_even_when_primary_certificate_is_fresh(self):
+        cert = self.setup_certificate()
+        shutil.copy(self.crypto_root / "new.crt", cert)
+        shutil.copy(self.crypto_root / "www_new.crt", self.root / "issued.crt")
+        self.env["CRON_EXECUTION"] = "1"
+        self.run_function("create_ssl", "example.com", "--www")
+        self.assertEqual(len(self.calls("wget")), 1)
+        self.assertEqual(cert.read_bytes(), (self.root / "issued.crt").read_bytes() + b"\n")
+        result = self.run_function("create_ssl", "example.com", "--www")
+        self.assertEqual(result.stdout, "")
+        self.assertEqual(len(self.calls("wget")), 1)
+
+    def test_cron_checks_primary_name_before_skipping_renewal(self):
+        cert = self.setup_certificate()
+        shutil.copy(self.crypto_root / "www_only.crt", cert)
+        shutil.copy(self.crypto_root / "www_new.crt", self.root / "issued.crt")
+        self.env["CRON_EXECUTION"] = "1"
+        self.run_function("create_ssl", "example.com")
+        self.assertEqual(len(self.calls("wget")), 1)
+        self.assertEqual(cert.read_bytes(), (self.root / "issued.crt").read_bytes() + b"\n")
+
+    def test_expired_www_certificate_retains_both_names_on_renewal(self):
+        cert = self.setup_certificate(www=True)
+        shutil.copy(self.crypto_root / "www_expired.crt", cert)
+        self.env["CRON_EXECUTION"] = "1"
+        self.run_function("create_ssl", "example.com")
+        requests = [call["args"] for call in self.calls("openssl") if call["args"][0] == "req"]
+        self.assertIn("subjectAltName=DNS:example.com,DNS:www.example.com", requests[0])
+        self.assertIn("create_ssl example.com --www", (self.root / "crontab").read_text())
+
+    def test_www_reload_failure_preserves_certificate_and_cron(self):
+        cert = self.setup_certificate()
+        before = cert.read_bytes()
+        shutil.copy(self.crypto_root / "www_new.crt", self.root / "issued.crt")
+        cron = "15 3 * * * CRON_EXECUTION=1 bash /old.sh create_ssl example.com\n"
+        (self.root / "crontab").write_text(cron)
+        self.state["nginx_reload_failure"] = True
+        self.run_function("create_ssl", "example.com", "--www", success=False)
+        self.assertEqual(cert.read_bytes(), before)
+        self.assertEqual((self.root / "crontab").read_text(), cron)
+
     def proxy_config(self):
         directory = self.root / "fs/etc/nginx/conf.d"
         directory.mkdir(parents=True, exist_ok=True)
@@ -318,6 +433,7 @@ shift
                 with self.subTest(legacy=legacy, enabled=enabled):
                     contents = template
                     if legacy:
+                        contents = contents.replace("# ccc:proxy example.com\n", "")
                         contents = contents.replace("    # listen [::]:443 ssl;\n", "")
                         # Old templates placed the redirect above the TLS settings.
                         contents = contents.replace(redirect_block + "\n", "")
@@ -399,6 +515,191 @@ shift
         self.state["nginx_test_failure"] = True
         self.run_function("enable_https", "example.com", success=False)
         self.assertEqual(config.read_text(), original)
+
+    def test_www_proxy_and_https_modes_are_idempotent(self):
+        config = self.proxy_config()
+        self.setup_certificate(www=True)
+        self.run_function("create_proxy", "example.com", "https://upstream.example:8443", "--www")
+        main, alias = config.read_text().split("# ccc:www example.com\n")
+        self.assertIn("proxy_pass https://upstream.example:8443;", main)
+        self.assertIn("proxy_set_header Host upstream.example:8443;", main)
+        self.assertNotIn("proxy_pass", alias)
+        self.assertIn("return 301 http://example.com$request_uri;", alias)
+        acme = "    location /.well-known/acme-challenge/ {\n" + alias.split(
+            "    location /.well-known/acme-challenge/ {\n")[1].split("\n    location / {")[0]
+        self.assertIn(acme, main)
+        for backend in ("host", "docker"):
+            self.state["nginx_backend"] = backend
+            for options in ((), ("--no-redirect",), ()):
+                with self.subTest(backend=backend, options=options):
+                    self.run_function("enable_https", "example.com", *options)
+                    first = config.read_text()
+                    self.run_function("enable_https", "example.com", *options)
+                    self.assertEqual(config.read_text(), first)
+                    main, alias = first.split("# ccc:www example.com\n")
+                    for block in (main, alias):
+                        self.assertIn(acme, block)
+                        lines = [line.strip() for line in block.splitlines()]
+                        self.assertEqual(lines.count("listen 443 ssl;"), 1)
+                        self.assertEqual(lines.count("listen [::]:443 ssl;"), 1)
+                    scheme = "$scheme" if options else "https"
+                    self.assertIn("return 301 " + scheme + "://example.com$request_uri;", alias)
+                    self.assertNotIn("if ($scheme", alias)
+                    self.assertEqual("return 301 https://$host$request_uri;" in
+                                     [line.strip() for line in main.splitlines()], not options)
+
+    def test_www_https_rejects_single_name_certificate_without_changing_config(self):
+        config = self.proxy_config()
+        cert = self.setup_certificate()
+        self.run_function("create_proxy", "example.com", "8000", "--www")
+        # Indented managed comments must not bypass the www certificate check.
+        config.write_text(config.read_text().replace("# ccc:www", "    # ccc:www"))
+        original = config.read_bytes()
+        calls = self.nginx_calls()
+        for fixture in ("new.crt", "www_only.crt", "www_expired.crt"):
+            with self.subTest(fixture=fixture):
+                shutil.copy(self.crypto_root / fixture, cert)
+                self.run_function("enable_https", "example.com", success=False)
+                self.assertEqual(config.read_bytes(), original)
+                self.assertEqual(self.nginx_calls(), calls)
+        self.assertEqual(list(config.parent.glob("*.bak.*")), [])
+
+    def test_www_https_rejects_unrecognized_or_incomplete_templates(self):
+        config = self.proxy_config()
+        self.setup_certificate(www=True)
+        self.run_function("create_proxy", "example.com", "8000", "--www")
+        original = config.read_text()
+        malformed = (
+            original.replace("# ccc:www example.com\n", ""),
+            original.replace("# ccc:proxy example.com\n", ""),
+            original.replace("server_name www.example.com;", "server_name unrelated.example.com;"),
+            original.replace("return 301 http://example.com$request_uri;", "return 302 /;"),
+            original.replace("    location / {\n        return 301 http://example.com$request_uri;\n    }",
+                             "    return 301 http://example.com$request_uri;\n    location / {\n    }"),
+            original.replace("alias /var/www/challenges/example.com/;", "alias /different/;"),
+            original + "server {\n    listen 8080;\n}\n",
+        )
+        calls = self.nginx_calls()
+        for contents in malformed:
+            with self.subTest(contents=contents):
+                config.write_text(contents)
+                self.run_function("enable_https", "example.com", success=False)
+                self.assertEqual(config.read_text(), contents)
+                self.assertEqual(self.nginx_calls(), calls)
+
+    def test_www_https_validation_and_reload_failure_restore_both_blocks(self):
+        config = self.proxy_config()
+        self.setup_certificate(www=True)
+        self.run_function("create_proxy", "example.com", "8000", "--www")
+        original = config.read_bytes()
+        config.chmod(0o640)
+        for failure in ("nginx_test_failure", "nginx_reload_failure"):
+            self.state = {failure: True}
+            self.run_function("enable_https", "example.com", success=False)
+            self.assertEqual(config.read_bytes(), original)
+            self.assertEqual(config.stat().st_mode & 0o777, 0o640)
+
+    @unittest.skipUnless(shutil.which("nginx"), "real Nginx is required for HTTP/TLS integration")
+    def test_www_redirects_and_acme_with_real_nginx(self):
+        class Upstream(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write((self.headers["Host"] + self.path).encode())
+
+            def log_message(self, *args):
+                pass
+
+        upstream = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Upstream)
+        thread = threading.Thread(target=upstream.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(upstream.server_close)
+        self.addCleanup(thread.join, 5)
+        self.addCleanup(upstream.shutdown)
+        with socket.socket() as http_listener, socket.socket() as tls_listener:
+            http_listener.bind(("127.0.0.1", 0))
+            tls_listener.bind(("127.0.0.1", 0))
+            http_port = http_listener.getsockname()[1]
+            https_port = tls_listener.getsockname()[1]
+        config = self.proxy_config()
+        cert = self.setup_certificate(www=True)
+        self.run_function("create_proxy", "example.com", str(upstream.server_port), "--www")
+        challenge = self.root / "fs/var/www/challenges/example.com"
+        challenge.mkdir(parents=True)
+        (challenge / "token").write_text("acme-token")
+        # The real worker keeps the test user, including in root-run containers.
+        nginx_config = self.root / "nginx.conf"
+        prefix = ("daemon off; master_process off;\npid " + str(self.root / "nginx.pid") + ";\n"
+                  "error_log stderr;\nevents {}\nhttp {\naccess_log off;\n")
+        for name in ("client_body", "proxy", "fastcgi", "uwsgi", "scgi"):
+            prefix += name + "_temp_path " + str(self.root / (name + "-temp")) + ";\n"
+
+        def request(host, path, tls=False):
+            connection = http.client.HTTPConnection("127.0.0.1", http_port, timeout=3)
+            if tls:
+                # Verify the fixture CA and hostname, including SNI, using a local socket.
+                context = ssl.create_default_context(cafile=str(cert))
+                connection.sock = context.wrap_socket(
+                    socket.create_connection(("127.0.0.1", https_port), timeout=3),
+                    server_hostname=host)
+            try:
+                connection.request("GET", path, headers={"Host": host})
+                response = connection.getresponse()
+                return response.status, response.getheader("Location"), response.read().decode()
+            finally:
+                connection.close()
+
+        for mode in ("http", "https", "no-redirect"):
+            with self.subTest(mode=mode):
+                if mode != "http":
+                    options = ("--no-redirect",) if mode == "no-redirect" else ()
+                    self.run_function("enable_https", "example.com", *options)
+                contents = config.read_text()
+                contents = re.sub(r"listen\s+80;", "listen 127.0.0.1:" + str(http_port) + ";", contents)
+                contents = contents.replace("[::]:80;", "[::]:" + str(http_port) + ";")
+                contents = contents.replace("listen 443 ssl;", "listen 127.0.0.1:" + str(https_port) + " ssl;")
+                contents = contents.replace("[::]:443 ssl;", "[::]:" + str(https_port) + " ssl;")
+                contents = contents.replace("/var/ssl/", str(cert.parent) + "/")
+                contents = contents.replace("/var/www/challenges/", str(challenge.parent) + "/")
+                contents = re.sub(r"access_log .*;", "access_log off;", contents)
+                contents = re.sub(r"error_log .*;", "error_log stderr;", contents)
+                nginx_config.write_text(prefix + contents + "\n}\n")
+                with tempfile.TemporaryFile() as errors:
+                    process = subprocess.Popen([shutil.which("nginx"), "-p", str(self.root),
+                                                "-c", str(nginx_config)], stdout=errors, stderr=errors)
+                    try:
+                        for _ in range(100):
+                            if process.poll() is not None:
+                                errors.seek(0)
+                                self.fail(errors.read().decode())
+                            try:
+                                with socket.create_connection(("127.0.0.1", http_port), timeout=0.1):
+                                    break
+                            except OSError:
+                                time.sleep(0.02)
+                        else:
+                            self.fail("Nginx did not start listening")
+                        for tls in ((False,) if mode == "http" else (False, True)):
+                            scheme = "https" if tls or mode == "https" else "http"
+                            status, location, _ = request("www.example.com", "/a%20b?x=1&y=2", tls)
+                            self.assertEqual((status, location),
+                                             (301, scheme + "://example.com/a%20b?x=1&y=2"))
+                            for host in ("example.com", "www.example.com"):
+                                self.assertEqual(request(host, "/.well-known/acme-challenge/token", tls),
+                                                 (200, None, "acme-token"))
+                                self.assertEqual(request(host, "/.well-known/acme-challenge/missing", tls)[0], 404)
+                            status, location, body = request("example.com", "/main?x=1", tls)
+                            if mode == "https" and not tls:
+                                self.assertEqual((status, location), (301, "https://example.com/main?x=1"))
+                            else:
+                                self.assertEqual((status, location, body), (200, None, "example.com/main?x=1"))
+                    finally:
+                        process.terminate()
+                        try:
+                            process.wait(timeout=5)
+                        except subprocess.TimeoutExpired:
+                            process.kill()
+                            process.wait(timeout=5)
 
     def test_build_preserves_local_source_and_same_named_working_directory(self):
         source = self.root / "local source/app"
