@@ -3,6 +3,7 @@ import http.client
 import http.server
 import json
 import os
+import pwd
 from pathlib import Path
 import re
 import shutil
@@ -61,7 +62,12 @@ class RegressionTests(unittest.TestCase):
         self.state = {}
         self.save_state()
         self.definitions = self.root / "definitions.sh"
-        self.definitions.write_text(SCRIPT.read_text().split("# 获取函数名\n", 1)[0])
+        shutil.copyfile(SCRIPT, self.definitions)
+        self.run_as = {}
+        if os.geteuid() == 0:
+            user = pwd.getpwnam("nobody")
+            self.run_as = dict(user=user.pw_uid, group=user.pw_gid, extra_groups=[])
+            os.chown(self.definitions, user.pw_uid, user.pw_gid)
         # Use the actual Python interpreter in wrappers even when python3 is mocked.
         wrapper = self.root / "command-wrapper"
         wrapper.write_text("#!" + sys.executable + "\n" + FAKES.read_text())
@@ -77,16 +83,24 @@ class RegressionTests(unittest.TestCase):
     def save_state(self):
         (self.root / "state.json").write_text(json.dumps(self.state))
 
-    def run_function(self, name, *args, success=True, cwd=None):
+    def run_function(self, name, *args, success=True, cwd=None, standalone=True, sourced=False):
         self.save_state()
-        # Load definitions only. Never execute the script's command dispatcher.
-        shell = '''source "$1"
-_as_root() { sudo "$@"; }  # Route privileged commands to the sandbox even as root.
-log() { printf '%s\\n' "$*"; }
-shift
-"$@"
-'''
-        result = subprocess.run(["bash", "-c", shell, "test", str(self.definitions), name, *args],
+        if name == "upgrade" or not standalone:
+            command = ["bash", str(self.definitions), name, *args]
+        else:
+            # Exercise exactly what gets copied to the other server, in a fresh Bash.
+            script = self.root / (name + ".sh")
+            with script.open("w") as output:
+                subprocess.run(["bash", str(self.definitions), name, "--declare"], stdout=output, check=True)
+            if sourced:
+                command = ["bash", "-c", 'source "$1"; shift; "$@"', "test", str(script), name, *args]
+            else:
+                command = ["bash", str(script), *args]
+        # The fake sudo is the filesystem boundary. Never exercise admin commands as real root.
+        if self.run_as:
+            for path in (self.root, *self.root.rglob("*")):
+                os.chown(path, self.run_as["user"], self.run_as["group"], follow_symlinks=False)
+        result = subprocess.run(command, **self.run_as,
                                 cwd=cwd or self.root, env=self.env, input="y\n", text=True,
                                 capture_output=True, timeout=30)
         if success:
@@ -113,6 +127,22 @@ shift
 
     def assert_no_acme_temp(self):
         self.assertEqual(list((self.root / "fs/var/ssl").glob(".acme-*")), [])
+
+    def test_standalone_and_toolkit_cron_entries_can_run(self):
+        self.setup_certificate()
+        for standalone in (True, False):
+            self.run_function("create_ssl", "example.com", standalone=standalone)
+            cron = (self.root / "crontab").read_text().strip()
+            job = cron.split(" * * * ", 1)[1]
+            result = subprocess.run(["/bin/sh", "-c", job], env=self.env, cwd=self.root,
+                                    **self.run_as, capture_output=True, text=True, timeout=30)
+            self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
+
+    def test_sourced_certificate_function_requests_a_fixed_renewal_entry(self):
+        self.setup_certificate()
+        result = self.run_function("create_ssl", "example.com", sourced=True)
+        self.assertIn("自动续期", result.stdout)
+        self.assertFalse((self.root / "crontab").exists())
 
     def test_existing_database_containers_preserve_password(self):
         self.state["containers"] = ["mysql1", "postgres1"]

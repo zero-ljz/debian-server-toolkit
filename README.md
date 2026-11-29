@@ -42,6 +42,20 @@ bash ccc.sh deploy_postgres 5432
 bash ccc.sh create_ssl example.com
 ```
 
+### 单独复制一个函数
+
+简单函数（例如 `install_monitoring_tools`）可以直接从源码复制到 Bash 中执行。需要管理员权限的命令会在普通用户下使用 `sudo`，root 可直接执行。FRP 和 Gost 会在目标机上自行识别架构。
+
+对于 `install_docker`、`deploy_postgres`、`create_ssl` 等使用共用函数的命令，用 `--declare`（简写 `-d`）导出。生成的文件会带上所需函数，可以复制到另一台服务器后编辑、执行，也可以用 `source` 加载，再按函数名调用。
+
+```bash
+bash ccc.sh deploy_postgres --declare > deploy_postgres.sh
+# 在目标机上执行，5433 为宿主机端口
+bash deploy_postgres.sh 5433
+```
+
+自动续期会再次执行 `create_ssl` 的脚本。请把完整工具或导出的证书脚本放在由 root 管理的固定路径，再用 `bash` 执行。交互式调用已加载的函数只签发并重载证书。`upgrade` 用于更新完整的 `ccc.sh`。
+
 `create_proxy` 的第二个参数可以是本地端口或远程 HTTP/HTTPS 地址：
 
 ```bash

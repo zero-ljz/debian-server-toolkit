@@ -11,13 +11,15 @@ grep -Fxq '  install_docker' /tmp/ccc-help
 bash ccc.sh systeminfo > /tmp/ccc-info
 grep -Fxq "VERSION_ID=\"$VERSION_ID\"" /tmp/ccc-info
 if bash ccc.sh system_init </dev/null; then exit 1; fi
-bash ccc.sh install_monitoring_tools <<< y
+bash ccc.sh install_monitoring_tools --declare > /tmp/ccc-monitoring.sh
+bash /tmp/ccc-monitoring.sh <<< y
 htop --version
 btop --version
 ncdu --version
 
 # CI uses the upstream repository. Regional runs can select the existing mirror prompt.
-printf 'y\n%s\nn\n' "${CCC_TEST_DOCKER_MIRROR:-n}" | bash ccc.sh install_docker
+bash ccc.sh install_docker --declare > /tmp/ccc-docker.sh
+printf 'y\n%s\nn\n' "${CCC_TEST_DOCKER_MIRROR:-n}" | bash /tmp/ccc-docker.sh
 grep -Fq "/linux/ubuntu $VERSION_CODENAME stable" /etc/apt/sources.list.d/docker.list
 dockerd --version
 docker compose version

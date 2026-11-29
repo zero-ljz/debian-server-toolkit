@@ -126,6 +126,11 @@ def sudo(args):
         return download(args)
     if command == "tee":
         data = sys.stdin.read()
+        if args == ["-a", "/var/log/ccc_script.log"]:
+            with (ROOT / "toolkit.log").open("a") as stream:
+                stream.write(data)
+            sys.stdout.write(data)
+            return 0
         Path(mapped(args[0])).write_text(data)
         sys.stdout.write(data)
         return 0
