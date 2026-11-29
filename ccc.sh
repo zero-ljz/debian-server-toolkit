@@ -22,6 +22,53 @@ log() {
     echo "[$(date +'%Y-%m-%d %H:%M:%S')] $1" | _as_root tee -a "$LOG_FILE"
 }
 
+# Keep an existing swap device or fstab entry, including inactive swap partitions.
+_configure_swap() (
+    local file=/swapfile active configured size_mb stage answer
+    active=$(_as_root swapon --show=NAME --noheadings) || return 1
+    configured=$(awk '$1 !~ /^#/ && $3 == "swap" {print $1; exit}' /etc/fstab) || return 1
+    if [[ -n $active || -n $configured || -e $file || -L $file ]]; then return 0; fi
+
+    echo '设置 Swap'
+    read -r -t 5 -p '是否继续？ (y):' answer
+    [[ $? == 142 || $answer == y ]] || return 0
+    size_mb=$(awk '/^MemTotal:/ {print 2 * int($2 / 1024)}' /proc/meminfo) || return 1
+    [[ $size_mb =~ ^[1-9][0-9]*$ ]] || return 1
+    stage=$(_as_root mktemp "${file}.XXXXXX") || return 1
+    trap '_as_root rm -f -- "$stage"' EXIT
+    if ! _as_root fallocate -l "${size_mb}M" "$stage"; then
+        _as_root dd if=/dev/zero of="$stage" bs=1M count="$size_mb" status=none || return 1
+    fi
+    _as_root mkswap "$stage" || return 1
+    # Publish exclusively; another invocation may already own /swapfile.
+    _as_root ln -T -- "$stage" "$file" || return 1
+    _as_root rm -- "$stage" || return 1
+    if ! _as_root swapon "$file"; then
+        _as_root rm -- "$file"
+        return 1
+    fi
+    printf '\n%s none swap sw 0 0\n' "$file" | _as_root tee -a /etc/fstab >/dev/null || {
+        printf 'Swap 已启用，请检查 /etc/fstab 的写入错误。\n' >&2
+        return 1
+    }
+)
+
+_enable_bbr() (
+    local config=/etc/sysctl.d/99-ccc-bbr.conf stage previous_cc previous_qdisc
+    previous_cc=$(sysctl -n net.ipv4.tcp_congestion_control) || return 1
+    previous_qdisc=$(sysctl -n net.core.default_qdisc) || return 1
+    stage=$(_as_root mktemp "${config}.XXXXXX") || return 1
+    trap '_as_root rm -f -- "$stage"' EXIT
+    printf '%s\n' 'net.core.default_qdisc=fq' 'net.ipv4.tcp_congestion_control=bbr' |
+        _as_root install -m 0644 /dev/stdin "$stage" || return 1
+    if _as_root sysctl -p "$stage" && [[ $(sysctl -n net.ipv4.tcp_congestion_control) == bbr ]] &&
+        _as_root mv -fT -- "$stage" "$config"; then
+        return 0
+    fi
+    _as_root sysctl -w "net.core.default_qdisc=$previous_qdisc" "net.ipv4.tcp_congestion_control=$previous_cc"
+    return 1
+)
+
 system_init(){
     if [ "$1" = "-d" ] || [ "$1" = "--declare" ]; then declare -f ${FUNCNAME}; return; fi
 
@@ -74,28 +121,7 @@ system_init(){
         fi
     fi
 
-    if [ ! -f "/swapfile" ]; then
-        echo -e "\n\n\n设置 Swap"
-        read -t 5 -p "是否继续？ (y):" answer
-        if [[ "$answer" == "y" || $? -eq 142 ]]; then
-            total_memory_mb=$(grep MemTotal /proc/meminfo | awk '{print int($2 / 1024)}')
-            swapfile_length=$(($total_memory_mb * 2))
-            log "正在创建 Swap 文件..."
-            if _as_root fallocate -l ${swapfile_length}M /swapfile 2>/dev/null; then
-                log "使用 fallocate 预分配空间成功"
-            else
-                log "fallocate 失败，正在使用 dd 写入连续块（这可能需要一些时间）..."
-                _as_root dd if=/dev/zero of=/swapfile bs=1M count=${swapfile_length} status=none
-            fi
-            _as_root chmod 600 /swapfile
-            # 格式化为交换分区
-            _as_root mkswap /swapfile
-            # 将文件添加到系统的/etc/fstab文件中，以便在系统启动时自动挂载
-            echo '/swapfile none swap sw 0 0' | _as_root tee -a /etc/fstab
-            # 启用交换文件
-            _as_root swapon /swapfile
-        fi
-    fi
+    _configure_swap || return 1
 
     if [ ! -f "/etc/systemd/zram-generator.conf" ]; then
         echo -e "\n\n\n开启 ZRAM 内存压缩 (高并发服务器不建议开启)"
@@ -115,15 +141,12 @@ EOF
         fi
     fi
 
-    if ! grep -qw bbr /proc/sys/net/ipv4/tcp_available_congestion_control; then
+    local congestion_control
+    congestion_control=$(sysctl -n net.ipv4.tcp_congestion_control) || return 1
+    if [[ $congestion_control != bbr ]]; then
         echo -e "\n\n\n启用 Google BBR"
         read -t 5 -p "是否继续？ (y):" answer
-        if [[ "$answer" == "y" || $? -eq 142 ]]; then
-            _as_root sh -c 'echo net.core.default_qdisc=fq >> /etc/sysctl.conf'
-            _as_root sh -c 'echo net.ipv4.tcp_congestion_control=bbr >> /etc/sysctl.conf'
-            echo -e "\n\n\n从配置文件加载内核参数（需要管理员）"
-            _as_root sysctl -p
-        fi
+        if [[ $? == 142 || $answer == y ]]; then _enable_bbr || return 1; fi
     fi
 
     echo -e "\n\n\n 安装必备组件"
@@ -298,6 +321,31 @@ WantedBy=multi-user.target
 EOF
 }
 
+# Ask APT to expand enabled .list and deb822 stanzas, including architecture filters.
+_existing_docker_repo() {
+    local distro=$1 suite=$2 arch=$3 targets uri repo existing='' compatible=0
+    targets=$(apt-get indextargets --no-release-info --format '$(URI)') || return 1
+    while IFS= read -r uri; do
+        case "$uri" in
+            https://download.docker.com/linux/*|https://mirrors.ustc.edu.cn/docker-ce/linux/*) ;;
+            *) continue ;;
+        esac
+        repo=${uri%%/dists/*}
+        if [[ $repo != */linux/"$distro" || $uri != "$repo/dists/$suite/"* ||
+              ( -n $existing && $repo != "$existing" ) ]]; then
+            printf 'Docker 软件源与当前系统或其他源冲突，请检查 APT 配置：%s\n' "$uri" >&2
+            return 1
+        fi
+        existing=$repo
+        if [[ $uri == "$repo/dists/$suite/stable/binary-$arch/Packages" ]]; then compatible=1; fi
+    done <<< "$targets"
+    if [[ -n $existing && $compatible == 0 ]]; then
+        printf '已有 Docker 软件源缺少 stable/%s，请检查 APT 配置。\n' "$arch" >&2
+        return 1
+    fi
+    printf '%s' "$existing"
+}
+
 install_docker() (
     if [ "$1" = "-d" ] || [ "$1" = "--declare" ]; then declare -f ${FUNCNAME}; return; fi
     
@@ -324,17 +372,28 @@ install_docker() (
     local host="download.docker.com"
     read -t 5 -p "是否使用中国大陆镜像？ (y): " answer && [ "$answer" == "y" ] && host="mirrors.ustc.edu.cn/docker-ce"
 
-    _as_root apt-get update && _as_root apt-get -y install ca-certificates curl gnupg || return 1
-    local repo="https://${host}/linux/${ID}"
-    local keydir
-    keydir=$(mktemp -d) || return 1
-    trap 'rm -rf -- "$keydir"' EXIT
-    curl -fsSL "${repo}/gpg" -o "$keydir/docker.asc" || return 1
-    gpg --batch --dearmor -o "$keydir/docker.gpg" "$keydir/docker.asc" || return 1
-    _as_root install -d -m 0755 /etc/apt/keyrings || return 1
-    _as_root install -m 0644 "$keydir/docker.gpg" /etc/apt/keyrings/docker.gpg || return 1
-    printf 'deb [arch=%s signed-by=/etc/apt/keyrings/docker.gpg] %s %s stable\n' "$arch" "$repo" "$suite" |
-        _as_root install -m 0644 /dev/stdin /etc/apt/sources.list.d/docker.list || return 1
+    local existing
+    existing=$(_existing_docker_repo "$ID" "$suite" "$arch") || return 1
+    if [[ -n $existing ]]; then
+        printf '复用已配置的 Docker 软件源 %s\n' "$existing"
+    else
+        if [[ -e /etc/apt/sources.list.d/docker.list || -L /etc/apt/sources.list.d/docker.list ||
+              -e /etc/apt/sources.list.d/docker.sources || -L /etc/apt/sources.list.d/docker.sources ]]; then
+            printf '已有 Docker 源文件但未找到兼容的启用项，请检查 /etc/apt/sources.list.d。\n' >&2
+            return 1
+        fi
+        _as_root apt-get update && _as_root apt-get -y install ca-certificates curl gnupg || return 1
+        local repo="https://${host}/linux/${ID}"
+        local keydir
+        keydir=$(mktemp -d) || return 1
+        trap 'rm -rf -- "$keydir"' EXIT
+        curl -fsSL "${repo}/gpg" -o "$keydir/docker.asc" || return 1
+        gpg --batch --dearmor -o "$keydir/docker.gpg" "$keydir/docker.asc" || return 1
+        _as_root install -d -m 0755 /etc/apt/keyrings || return 1
+        _as_root install -m 0644 "$keydir/docker.gpg" /etc/apt/keyrings/docker.gpg || return 1
+        printf 'deb [arch=%s signed-by=/etc/apt/keyrings/docker.gpg] %s %s stable\n' "$arch" "$repo" "$suite" |
+            _as_root install -m 0644 /dev/stdin /etc/apt/sources.list.d/docker.list || return 1
+    fi
     _as_root apt-get update && _as_root apt-get -y install docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin || return 1
 
     if read -t 5 -p "是否使用中国大陆注册表？ (y): " answer && [ "$answer" == "y" ]; then

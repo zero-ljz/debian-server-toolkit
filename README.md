@@ -8,7 +8,7 @@
 - CPU 架构：`amd64`、`arm64`；本次 Ubuntu 集成验证覆盖 `amd64`。第三方工具还取决于上游是否提供对应构建
 - 运行环境：Bash 和 APT。需要管理员权限的操作可由 root 直接运行，普通用户需要 `sudo`。系统初始化和服务管理需要已启动的 systemd。
 
-Docker 安装会从 `/etc/os-release` 读取发行版及代号，选择对应的 Debian 或 Ubuntu 软件源。Ubuntu 软件源需要启用 `universe` 组件以安装 `btop` 等工具。最小镜像中可以直接运行 `bash ccc.sh --help` 和 `bash ccc.sh systeminfo`。仅使用 systemd journal 记录 SSH 登录的服务器上，`install_fail2ban` 会配置 journal 后端并检查 `sshd` jail。
+Docker 安装会从 `/etc/os-release` 读取发行版及代号，选择对应的 Debian 或 Ubuntu 软件源。已有匹配的 Docker 官方源或中科大镜像源时，沿用其配置和签名密钥。Ubuntu 软件源需要启用 `universe` 组件以安装 `btop` 等工具。最小镜像中可以直接运行 `bash ccc.sh --help` 和 `bash ccc.sh systeminfo`。仅使用 systemd journal 记录 SSH 登录的服务器上，`install_fail2ban` 会配置 journal 后端并检查 `sshd` jail。
 
 ## 下载
 
