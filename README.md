@@ -1,15 +1,14 @@
 # Debian Server Toolkit
 
-`ccc.sh` 是一个面向 Debian 服务器的交互式 Bash 运维脚本，集中提供系统初始化、软件安装、容器部署、反向代理、证书和监控工具等常用操作。
+`ccc.sh` 是一个面向 Debian 和 Ubuntu Server 的交互式 Bash 运维脚本，集中提供系统初始化、软件安装、容器部署、反向代理、证书和监控工具等常用操作。
 
 ## 支持范围
 
-- 主要目标系统：Debian 11、Debian 12
-- 可能兼容：使用 `apt` 和 `systemd` 的 Ubuntu 版本，但目前没有完整验证
-- CPU 架构：`amd64`、`arm64`；部分第三方工具仍取决于其上游是否提供对应构建
-- 运行环境：Bash、`sudo`、`apt`、`systemd` 和可访问互联网的网络
+- 支持 Debian 11、Debian 12，以及 Ubuntu Server 22.04 LTS（jammy）和 24.04 LTS（noble）
+- CPU 架构：`amd64`、`arm64`；本次 Ubuntu 集成验证覆盖 `amd64`。第三方工具还取决于上游是否提供对应构建
+- 运行环境：Bash 和 APT。需要管理员权限的操作可由 root 直接运行，普通用户需要 `sudo`。系统初始化和服务管理需要已启动的 systemd。
 
-脚本会读取 `/etc/os-release`，并大量使用 Debian 系的软件包名和服务路径，不支持 Alpine、CentOS、RHEL 等非 Debian 系发行版。
+Docker 安装会从 `/etc/os-release` 读取发行版及代号，选择对应的 Debian 或 Ubuntu 软件源。Ubuntu 软件源需要启用 `universe` 组件以安装 `btop` 等工具。最小镜像中可以直接运行 `bash ccc.sh --help` 和 `bash ccc.sh systeminfo`。仅使用 systemd journal 记录 SSH 登录的服务器上，`install_fail2ban` 会配置 journal 后端并检查 `sshd` jail。
 
 ## 下载
 
@@ -163,7 +162,7 @@ bash ccc.sh deploy_gitea 3000 222
 
 此脚本会执行具有系统级影响的操作，不应在不了解具体函数内容的情况下直接用于生产环境。
 
-- 多数操作使用 `sudo`，会修改 `/etc` 下的配置、systemd 服务、软件源、Swap、SSH、Nginx 和定时任务。
+- 多数操作需要管理员权限，会修改 `/etc` 下的配置、systemd 服务、软件源、Swap、SSH、Nginx 和定时任务。
 - 27 处交互读取设置了超时，其中部分逻辑会在约 5 秒无输入后视为继续执行。不要把交互式函数当作可无人值守运行的安全脚本。
 - 部署函数可能创建或替换同名 Docker 容器、网络、数据目录和端口映射。
 - Redis、RabbitMQ 等函数包含示例默认密码。公开服务前必须改为独立的强密码，并限制监听地址和防火墙规则。
@@ -185,3 +184,9 @@ python3 -m unittest discover -s tests -v
 当前 ShellCheck 仅阻止错误级问题。脚本包含较多历史代码，警告和风格问题应在不改变既有部署行为的前提下逐步处理。
 
 回归测试需要 Linux、Bash、Python 3 和 OpenSSL，使用临时目录及模拟命令检查部署和证书失败路径，不执行真实部署或访问 ACME 服务。安装 Nginx 后，还会在本地临时端口验证 HTTP/HTTPS 的 `www` 跳转、路径和查询参数保留、主站代理及两个域名的 ACME 文件访问；未安装 Nginx 时跳过该项，CI 会安装并运行它。`.gitattributes` 固定 Shell 脚本使用 LF，避免 Windows 检出后在 Linux 上出现 CRLF 语法错误。
+
+Ubuntu 集成检查在干净的 22.04 和 24.04 amd64 容器中实际安装监控工具、Docker Engine 和 CLI 插件，并以普通用户运行包含本地 Nginx HTTP/TLS 请求的回归测试。可在仓库根目录复现，例如：
+
+```bash
+docker run --rm -v "$PWD:/src:ro" -w /src ubuntu:24.04 bash tests/ubuntu-smoke.sh
+```

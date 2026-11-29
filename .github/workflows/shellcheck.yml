@@ -27,3 +27,13 @@ jobs:
 
       - name: Run regression tests
         run: python3 -m unittest discover -s tests -v
+
+  ubuntu:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        release: ['22.04', '24.04']
+    steps:
+      - uses: actions/checkout@v4
+      - name: Exercise the toolkit in a clean Ubuntu userspace
+        run: docker run --rm -v "$PWD:/src:ro" -w /src "ubuntu:${{ matrix.release }}" bash tests/ubuntu-smoke.sh

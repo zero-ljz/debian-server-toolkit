@@ -4,24 +4,31 @@
 # line ending=\n
 
 # wget https://raw.githubusercontent.com/zero-ljz/debian-server-toolkit/main/ccc.sh
-# apt insall sudo
 # bash ./ccc.sh
 
 # 获取系统信息
 ARCH=$(uname -m | sed -e 's/x86_64/amd64/' -e 's/aarch64/arm64/') # amd64
-OS_ID=$(grep '^ID=' /etc/os-release | cut -d= -f2 | sed 's/"//g') # debian
-OS_VERSION_ID=$(grep '^VERSION_ID=' /etc/os-release | cut -d= -f2 | sed 's/"//g') # 11
-OS_VERSION_CODENAME=$(grep '^VERSION_CODENAME=' /etc/os-release | cut -d= -f2) # bullseye
-
 LOG_FILE="/var/log/ccc_script.log"
 
+_as_root() {
+    if (( EUID == 0 )); then
+        "$@"
+    else
+        sudo "$@"
+    fi
+}
+
 log() {
-    echo "[$(date +'%Y-%m-%d %H:%M:%S')] $1" | sudo tee -a "$LOG_FILE"
+    echo "[$(date +'%Y-%m-%d %H:%M:%S')] $1" | _as_root tee -a "$LOG_FILE"
 }
 
 system_init(){
-    # 执行这个函数需用sudo
     if [ "$1" = "-d" ] || [ "$1" = "--declare" ]; then declare -f ${FUNCNAME}; return; fi
+
+    if [[ ! -d /run/systemd/system ]]; then
+        printf 'system_init 需要已启动 systemd 的 Debian 或 Ubuntu 服务器。\n' >&2
+        return 1
+    fi
 
     echo -e "\n\n\n------------------------------安装必备组件 && 系统配置------------------------------"
     read -p "是否继续？ (y)" -t 5 answer && [ ! $? -eq 142 ] && [ "$answer" != "y" ] && return
@@ -29,30 +36,42 @@ system_init(){
     echo -e "\n\n\n 配置语言"
     read -t 5 -p "是否继续？ (y):" answer
     if [[ "$answer" == "y" || $? -eq 142 ]]; then
+        if ! command -v locale-gen >/dev/null; then
+            _as_root apt-get update && _as_root apt-get install -y locales || return 1
+        fi
         # dpkg-reconfigure locales
         # 启用一个区域设置
-        sudo sed -i '/^# zh_CN.UTF-8 UTF-8$/s/^#//' /etc/locale.gen
+        _as_root sed -i '/^# zh_CN.UTF-8 UTF-8$/s/^#//' /etc/locale.gen
         # 生成区域设置
-        sudo locale-gen
+        _as_root locale-gen || return 1
         # 设置系统环境的默认区域
-        sudo update-locale LANG=zh_CN.UTF-8
+        _as_root update-locale LANG=zh_CN.UTF-8 || return 1
     fi
 
     echo -e "\n\n\n 配置时区"
     read -t 5 -p "是否继续？ (y):" answer
     if [[ "$answer" == "y" || $? -eq 142 ]]; then
         # dpkg-reconfigure tzdata
-        sudo timedatectl set-timezone Asia/Shanghai
+        _as_root timedatectl set-timezone Asia/Shanghai
     fi
 
     echo -e "\n\n\n 设置ssh 120*720=86400 24小时不断开连接"
     read -t 5 -p "是否继续？ (y):" answer
     if [[ "$answer" == "y" || $? -eq 142 ]]; then
-        sudo cp "/etc/ssh/sshd_config" "/etc/ssh/sshd_config-OLD-$(date +%y%m%d-%H%M%S)"
-        sudo sed -i 's/^#\?TCPKeepAlive.*/TCPKeepAlive yes/' /etc/ssh/sshd_config
-        sudo sed -i 's|#ClientAliveInterval 0|ClientAliveInterval 120|g' /etc/ssh/sshd_config
-        sudo sed -i 's|#ClientAliveCountMax 3|ClientAliveCountMax 720|g' /etc/ssh/sshd_config
-        sudo systemctl restart sshd
+        # ssh.socket can be listening before systemd creates ssh.service's RuntimeDirectory.
+        if [[ ! -d /run/sshd ]]; then
+            _as_root install -d -m 0755 -o root -g root /run/sshd || return 1
+        fi
+        local ssh_backup
+        ssh_backup=$(_as_root mktemp /etc/ssh/sshd_config-OLD-XXXXXXXX) || return 1
+        _as_root cp -p /etc/ssh/sshd_config "$ssh_backup" || return 1
+        if ! _as_root sed -i -e 's/^#\?TCPKeepAlive.*/TCPKeepAlive yes/' \
+            -e 's/^#ClientAliveInterval 0$/ClientAliveInterval 120/' \
+            -e 's/^#ClientAliveCountMax 3$/ClientAliveCountMax 720/' /etc/ssh/sshd_config ||
+            ! _as_root /usr/sbin/sshd -t || ! _as_root systemctl try-reload-or-restart ssh.service; then
+            _as_root cp -p "$ssh_backup" /etc/ssh/sshd_config
+            return 1
+        fi
     fi
 
     if [ ! -f "/swapfile" ]; then
@@ -62,19 +81,19 @@ system_init(){
             total_memory_mb=$(grep MemTotal /proc/meminfo | awk '{print int($2 / 1024)}')
             swapfile_length=$(($total_memory_mb * 2))
             log "正在创建 Swap 文件..."
-            if sudo fallocate -l ${swapfile_length}M /swapfile 2>/dev/null; then
+            if _as_root fallocate -l ${swapfile_length}M /swapfile 2>/dev/null; then
                 log "使用 fallocate 预分配空间成功"
             else
                 log "fallocate 失败，正在使用 dd 写入连续块（这可能需要一些时间）..."
-                sudo dd if=/dev/zero of=/swapfile bs=1M count=${swapfile_length} status=none
+                _as_root dd if=/dev/zero of=/swapfile bs=1M count=${swapfile_length} status=none
             fi
-            sudo chmod 600 /swapfile
+            _as_root chmod 600 /swapfile
             # 格式化为交换分区
-            sudo mkswap /swapfile
+            _as_root mkswap /swapfile
             # 将文件添加到系统的/etc/fstab文件中，以便在系统启动时自动挂载
-            echo '/swapfile none swap sw 0 0' | sudo tee -a /etc/fstab
+            echo '/swapfile none swap sw 0 0' | _as_root tee -a /etc/fstab
             # 启用交换文件
-            sudo swapon /swapfile
+            _as_root swapon /swapfile
         fi
     fi
 
@@ -82,37 +101,37 @@ system_init(){
         echo -e "\n\n\n开启 ZRAM 内存压缩 (高并发服务器不建议开启)"
         read -t 5 -p "是否继续？ (y):" answer
         if [[ "$answer" == "y" || $? -eq 142 ]]; then
-            sudo apt update && sudo apt install -y systemd-zram-generator
-            sudo tee /etc/systemd/zram-generator.conf <<EOF >/dev/null
+            _as_root apt update && _as_root apt install -y systemd-zram-generator
+            _as_root tee /etc/systemd/zram-generator.conf <<EOF >/dev/null
 [zram0]
 zram-size = ram * 0.75
 compression-algorithm = zstd
 swap-priority = 100
 EOF
-            sudo systemctl daemon-reload
-            sudo systemctl start systemd-zram-setup@zram0.service
+            _as_root systemctl daemon-reload
+            _as_root systemctl start systemd-zram-setup@zram0.service
             echo "ZRAM 配置完成，当前状态："
-            sudo swapon --show
+            _as_root swapon --show
         fi
     fi
 
-    if [ -z "$(lsmod | grep bbr)" ]; then
+    if ! grep -qw bbr /proc/sys/net/ipv4/tcp_available_congestion_control; then
         echo -e "\n\n\n启用 Google BBR"
         read -t 5 -p "是否继续？ (y):" answer
         if [[ "$answer" == "y" || $? -eq 142 ]]; then
-            sudo sh -c 'echo net.core.default_qdisc=fq >> /etc/sysctl.conf'
-            sudo sh -c 'echo net.ipv4.tcp_congestion_control=bbr >> /etc/sysctl.conf'
+            _as_root sh -c 'echo net.core.default_qdisc=fq >> /etc/sysctl.conf'
+            _as_root sh -c 'echo net.ipv4.tcp_congestion_control=bbr >> /etc/sysctl.conf'
             echo -e "\n\n\n从配置文件加载内核参数（需要管理员）"
-            sudo sysctl -p
+            _as_root sysctl -p
         fi
     fi
 
     echo -e "\n\n\n 安装必备组件"
     read -t 5 -p "是否继续？ (y):" answer
     if [[ "$answer" == "y" || $? -eq 142 ]]; then
-        sudo apt -y install openssl aptitude telnet perl lsof
-        sudo apt -y install sqlite3 lua5.3
-        sudo apt install -y \
+        _as_root apt -y install openssl aptitude telnet perl lsof
+        _as_root apt -y install sqlite3 lua5.3
+        _as_root apt install -y \
         curl \
         wget \
         git \
@@ -146,7 +165,7 @@ install_python(){
     # sudo apt -y install python3 python3-pip python3-venv python3-dev python3-setuptools
 
     # debian编译依赖包集合
-    sudo apt update && sudo apt install build-essential libssl-dev zlib1g-dev libbz2-dev libreadline-dev libsqlite3-dev wget curl llvm libncursesw5-dev xz-utils tk-dev libxml2-dev libxmlsec1-dev libffi-dev liblzma-dev uuid-dev -y
+    _as_root apt-get update && _as_root apt-get install -y build-essential libssl-dev zlib1g-dev libbz2-dev libreadline-dev libsqlite3-dev wget curl llvm libncurses-dev xz-utils tk-dev libxml2-dev libxmlsec1-dev libffi-dev liblzma-dev uuid-dev || return 1
     # 安装pyenv
     curl https://pyenv.run | bash
     # 注入环境变量并写入 ~/.bashrc
@@ -183,18 +202,17 @@ install_supervisor(){
     read -p "是否继续？ (y)" -t 5 answer && [ ! $? -eq 142 ] && [ "$answer" != "y" ] && return
     
     # 使用系统包管理器安装，避免现代操作系统上的 PEP 668 pip 全局安装限制
-    sudo apt update && sudo apt install -y supervisor
+    _as_root apt-get update && _as_root apt-get install -y supervisor || return 1
     
     # 确保配置支持 *.ini 后缀，且是幂等的（避免多次运行脚本重复追加）
     if [ -f "/etc/supervisor/supervisord.conf" ]; then
         if ! grep -q '\*\.ini' /etc/supervisor/supervisord.conf; then
-            sudo sed -i 's|files = /etc/supervisor/conf.d/\*.conf|files = /etc/supervisor/conf.d/*.conf /etc/supervisor/conf.d/*.ini|g' /etc/supervisor/supervisord.conf
+            _as_root sed -i 's|files = /etc/supervisor/conf.d/\*.conf|files = /etc/supervisor/conf.d/*.conf /etc/supervisor/conf.d/*.ini|g' /etc/supervisor/supervisord.conf
         fi
     fi
     
-    sudo systemctl daemon-reload
-    sudo systemctl enable supervisor
-    sudo systemctl start supervisor
+    _as_root systemctl daemon-reload || return 1
+    _as_root systemctl enable --now supervisor || return 1
     log "Supervisor 已通过 Systemd 成功启动并设置开机自启"
 }
 
@@ -209,7 +227,7 @@ create_supervisor(){
     local command="$2"
     local working_dir="${3:-"/usr/local/bin/"}"
 
-    sudo tee /etc/supervisor/conf.d/${app_name}.ini <<EOF >/dev/null
+    _as_root tee /etc/supervisor/conf.d/${app_name}.ini <<EOF >/dev/null
 [program:${app_name}]
 directory=${working_dir}
 command=${command}
@@ -229,9 +247,9 @@ stdout_logfile=/var/log/${app_name}.log
 EOF
 
     # 重新读取配置文件
-    sudo supervisorctl reread
+    _as_root supervisorctl reread
     # 应用更改
-    sudo supervisorctl update
+    _as_root supervisorctl update
 
     # supervisorctl restart ${app_name}
     # 重载配置和重启所有进程
@@ -251,9 +269,9 @@ create_service(){
     local command="$2"
     local working_dir="${3:-"/usr/local/bin/"}"
 
-    sudo touch /etc/systemd/system/${app_name}.service
-    sudo chmod 755 /etc/systemd/system/${app_name}.service
-    sudo tee /etc/systemd/system/${app_name}.service <<EOF >/dev/null
+    _as_root touch /etc/systemd/system/${app_name}.service
+    _as_root chmod 755 /etc/systemd/system/${app_name}.service
+    _as_root tee /etc/systemd/system/${app_name}.service <<EOF >/dev/null
 [Unit]
 Description=${app_name}
 # 确保网络完全在线后再启动（比普通的 network.target 更稳，防止应用启动时因网络未就绪报错）
@@ -280,9 +298,23 @@ WantedBy=multi-user.target
 EOF
 }
 
-install_docker(){
+install_docker() (
     if [ "$1" = "-d" ] || [ "$1" = "--declare" ]; then declare -f ${FUNCNAME}; return; fi
     
+    local ID= VERSION_CODENAME= UBUNTU_CODENAME= suite arch
+    # shellcheck source=/dev/null
+    . /etc/os-release || return 1
+    case "$ID" in
+        ubuntu) suite=${UBUNTU_CODENAME:-$VERSION_CODENAME} ;;
+        debian) suite=$VERSION_CODENAME ;;
+        *) printf 'Docker 安装仅支持 Debian 和 Ubuntu。\n' >&2; return 1 ;;
+    esac
+    if [[ ! $suite =~ ^[a-z0-9][a-z0-9-]*$ ]]; then
+        printf '无法确定 %s 的 Docker APT 发行版代号。\n' "$ID" >&2
+        return 1
+    fi
+    arch=$(dpkg --print-architecture) || return 1
+
     echo -e "\n\n\n------------------------------安装 Docker------------------------------"
     read -p "是否继续？ (y)" -t 5 answer && [ ! $? -eq 142 ] && [ "$answer" != "y" ] && return
 
@@ -292,22 +324,21 @@ install_docker(){
     local host="download.docker.com"
     read -t 5 -p "是否使用中国大陆镜像？ (y): " answer && [ "$answer" == "y" ] && host="mirrors.ustc.edu.cn/docker-ce"
 
-    echo -e "\n\n\n 安装包以允许sudo apt通过HTTPS使用存储库"
-    sudo apt-get update && sudo apt-get -y install ca-certificates curl gnupg
-    
-    echo -e "\n\n\n 添加 Docker 的官方 GPG 密钥"
-    sudo mkdir -m 0755 -p /etc/apt/keyrings
-    curl -fsSL https://${host}/linux/${OS_ID}/gpg | sudo gpg --yes --dearmor -o /etc/apt/keyrings/docker.gpg
-    sudo chmod a+r /etc/apt/keyrings/docker.gpg
-    
-    echo -e "\n\n\n 设置存储库"
-    echo "deb [arch="$(dpkg --print-architecture)" signed-by=/etc/apt/keyrings/docker.gpg] https://${host}/linux/${OS_ID} "$(. /etc/os-release && echo "$VERSION_CODENAME")" stable" | sudo tee /etc/apt/sources.list.d/docker.list > /dev/null
-    
-    echo -e "\n\n\n 安装 Docker Engine、containerd 和 Docker Compose"
-    sudo apt-get update && sudo apt-get -y install docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+    _as_root apt-get update && _as_root apt-get -y install ca-certificates curl gnupg || return 1
+    local repo="https://${host}/linux/${ID}"
+    local keydir
+    keydir=$(mktemp -d) || return 1
+    trap 'rm -rf -- "$keydir"' EXIT
+    curl -fsSL "${repo}/gpg" -o "$keydir/docker.asc" || return 1
+    gpg --batch --dearmor -o "$keydir/docker.gpg" "$keydir/docker.asc" || return 1
+    _as_root install -d -m 0755 /etc/apt/keyrings || return 1
+    _as_root install -m 0644 "$keydir/docker.gpg" /etc/apt/keyrings/docker.gpg || return 1
+    printf 'deb [arch=%s signed-by=/etc/apt/keyrings/docker.gpg] %s %s stable\n' "$arch" "$repo" "$suite" |
+        _as_root install -m 0644 /dev/stdin /etc/apt/sources.list.d/docker.list || return 1
+    _as_root apt-get update && _as_root apt-get -y install docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin || return 1
 
     if read -t 5 -p "是否使用中国大陆注册表？ (y): " answer && [ "$answer" == "y" ]; then
-        sudo tee /etc/docker/daemon.json <<EOF >/dev/null
+        _as_root tee /etc/docker/daemon.json <<EOF >/dev/null
 {
   "registry-mirrors": [
     "https://docker.1panel.live",
@@ -319,7 +350,7 @@ install_docker(){
 EOF
         # 备用 http://mirrors.ustc.edu.cn http://hub.daocloud.io
     fi
-}
+)
 
 install_nodejs(){
     if [ "$1" = "-d" ] || [ "$1" = "--declare" ]; then declare -f ${FUNCNAME}; return; fi
@@ -333,7 +364,7 @@ install_nodejs(){
 
     local version=${1:-24} # 22
     
-    sudo apt -y install npm
+    _as_root apt -y install npm
     # 使用版本管理器安装nodejs https://learn.microsoft.com/zh-cn/windows/dev-environment/javascript/nodejs-on-wsl?source=recommendations
     curl -o- https://raw.githubusercontent.com/nvm-sh/nvm/master/install.sh | bash
 
@@ -372,7 +403,7 @@ _certificate_covers_domains(){
     shift
     for domain in "$@"; do
         # x509 -checkhost 在不匹配时仍可能返回 0；verify 会正确返回失败。
-        sudo openssl verify -verify_hostname "$domain" -partial_chain \
+        _as_root openssl verify -verify_hostname "$domain" -partial_chain \
             -trusted "$certificate" "$certificate" >/dev/null 2>&1 || return 1
     done
 }
@@ -407,8 +438,8 @@ create_ssl() (
 
     # 读取 SAN 而非校验证书有效期，过期证书也不能在续期时丢失 www。
     local existing_san
-    if sudo test -s "$DOMAIN_FULLCHAIN_CRT" &&
-        existing_san=$(sudo openssl x509 -noout -ext subjectAltName -in "$DOMAIN_FULLCHAIN_CRT" 2>/dev/null); then
+    if _as_root test -s "$DOMAIN_FULLCHAIN_CRT" &&
+        existing_san=$(_as_root openssl x509 -noout -ext subjectAltName -in "$DOMAIN_FULLCHAIN_CRT" 2>/dev/null); then
         if printf '%s\n' "$existing_san" | tr ', \t\r\n' '\n' | grep -Fxiq -- "DNS:www.${domain_name}"; then
             www=1
         fi
@@ -421,90 +452,90 @@ create_ssl() (
         subject_alt_name+=",DNS:www.${domain_name}"
     fi
 
-    if [ "${CRON_EXECUTION:-}" = "1" ] && sudo test -s "$DOMAIN_FULLCHAIN_CRT" &&
-        sudo openssl x509 -checkend 2592000 -noout -in "$DOMAIN_FULLCHAIN_CRT" >/dev/null 2>&1 &&
+    if [ "${CRON_EXECUTION:-}" = "1" ] && _as_root test -s "$DOMAIN_FULLCHAIN_CRT" &&
+        _as_root openssl x509 -checkend 2592000 -noout -in "$DOMAIN_FULLCHAIN_CRT" >/dev/null 2>&1 &&
         _certificate_covers_domains "$DOMAIN_FULLCHAIN_CRT" "${domains[@]}"; then
         return 0
     fi
 
     local -a nginx_command
-    if command -v docker >/dev/null 2>&1 && sudo docker ps --format '{{.Names}}' 2>/dev/null | grep -qx 'nginx1'; then
-        nginx_command=(sudo docker exec nginx1 nginx)
+    if command -v docker >/dev/null 2>&1 && _as_root docker ps --format '{{.Names}}' 2>/dev/null | grep -qx 'nginx1'; then
+        nginx_command=(_as_root docker exec nginx1 nginx)
     elif command -v nginx >/dev/null 2>&1; then
-        nginx_command=(sudo nginx)
+        nginx_command=(_as_root nginx)
     else
         log "ERROR: No running nginx1 container or host nginx found; cannot reload the certificate."
         return 1
     fi
 
-    sudo install -d -m 0755 -o root -g root "$SSL_DIR" "$acme_dir" || return 1
+    _as_root install -d -m 0755 -o root -g root "$SSL_DIR" "$acme_dir" || return 1
     local work_dir
-    work_dir=$(sudo mktemp -d "$SSL_DIR/.acme-${domain_name}.XXXXXX") || return 1
+    work_dir=$(_as_root mktemp -d "$SSL_DIR/.acme-${domain_name}.XXXXXX") || return 1
     # root 创建的 0700 临时目录，避免执行其他用户预先放置的程序。
-    trap 'sudo rm -rf -- "$work_dir"' EXIT
+    trap '_as_root rm -rf -- "$work_dir"' EXIT
     local ACME_TINY="$work_dir/acme_tiny.py"
     local TMP_FULLCHAIN_CRT="$work_dir/fullchain.crt"
 
     # 先生成完整密钥再以硬链接发布；并发申请也不会覆盖已有密钥。
     local key bits
     for key in "$ACCOUNT_KEY" "$DOMAIN_KEY"; do
-        if ! sudo test -e "$key"; then
+        if ! _as_root test -e "$key"; then
             bits=2048
             [ "$key" = "$ACCOUNT_KEY" ] && bits=4096
-            sudo openssl genrsa -out "$work_dir/new.key" "$bits" || return 1
-            sudo chmod 600 "$work_dir/new.key" || return 1
-            sudo ln -- "$work_dir/new.key" "$key" || { sudo test -s "$key" || return 1; }
-            sudo rm -- "$work_dir/new.key" || return 1
+            _as_root openssl genrsa -out "$work_dir/new.key" "$bits" || return 1
+            _as_root chmod 600 "$work_dir/new.key" || return 1
+            _as_root ln -- "$work_dir/new.key" "$key" || { _as_root test -s "$key" || return 1; }
+            _as_root rm -- "$work_dir/new.key" || return 1
         fi
-        sudo openssl pkey -in "$key" -noout >/dev/null || return 1
+        _as_root openssl pkey -in "$key" -noout >/dev/null || return 1
     done
 
     log "Generate CSR..."
-    sudo openssl req -new -sha256 -key "$DOMAIN_KEY" -subj "/" \
+    _as_root openssl req -new -sha256 -key "$DOMAIN_KEY" -subj "/" \
         -addext "subjectAltName=${subject_alt_name}" -out "$work_dir/domain.csr" || return 1
-    sudo install -m 0644 "$work_dir/domain.csr" "$DOMAIN_CSR" || return 1
-    if ! sudo wget --quiet -O "$ACME_TINY" https://raw.githubusercontent.com/diafygi/acme-tiny/master/acme_tiny.py; then
+    _as_root install -m 0644 "$work_dir/domain.csr" "$DOMAIN_CSR" || return 1
+    if ! _as_root wget --quiet -O "$ACME_TINY" https://raw.githubusercontent.com/diafygi/acme-tiny/master/acme_tiny.py; then
         log "ERROR: ACME client download failed; no client executed."
         return 1
     fi
     # 同时检查签发程序和证书写入的状态；挑战文件需能被 Nginx 读取。
     if ! (set -o pipefail
-        sudo sh -c 'umask 022; exec /usr/bin/python3 "$@"' sh "$ACME_TINY" \
+        _as_root sh -c 'umask 022; exec /usr/bin/python3 "$@"' sh "$ACME_TINY" \
             --account-key "$ACCOUNT_KEY" --csr "$work_dir/domain.csr" --acme-dir "$acme_dir" |
-            sudo tee "$TMP_FULLCHAIN_CRT" >/dev/null
+            _as_root tee "$TMP_FULLCHAIN_CRT" >/dev/null
     ); then
         log "ERROR: SSL generation failed; existing certificate preserved."
         return 1
     fi
-    sudo openssl x509 -checkend 0 -noout -in "$TMP_FULLCHAIN_CRT" >/dev/null || return 1
+    _as_root openssl x509 -checkend 0 -noout -in "$TMP_FULLCHAIN_CRT" >/dev/null || return 1
     if ! _certificate_covers_domains "$TMP_FULLCHAIN_CRT" "${domains[@]}"; then
         log "ERROR: Certificate does not cover all requested domains or is invalid; existing certificate preserved."
         return 1
     fi
     local cert_public_key domain_public_key
-    cert_public_key=$(sudo openssl x509 -pubkey -noout -in "$TMP_FULLCHAIN_CRT") || return 1
-    domain_public_key=$(sudo openssl pkey -pubout -in "$DOMAIN_KEY") || return 1
+    cert_public_key=$(_as_root openssl x509 -pubkey -noout -in "$TMP_FULLCHAIN_CRT") || return 1
+    domain_public_key=$(_as_root openssl pkey -pubout -in "$DOMAIN_KEY") || return 1
     if [ "$cert_public_key" != "$domain_public_key" ]; then
         log "ERROR: Certificate does not match the domain key."
         return 1
     fi
 
     local had_certificate=0
-    if sudo test -e "$DOMAIN_FULLCHAIN_CRT"; then
-        sudo cp -p -- "$DOMAIN_FULLCHAIN_CRT" "$work_dir/previous.crt" || return 1
+    if _as_root test -e "$DOMAIN_FULLCHAIN_CRT"; then
+        _as_root cp -p -- "$DOMAIN_FULLCHAIN_CRT" "$work_dir/previous.crt" || return 1
         had_certificate=1
     fi
-    sudo chmod 644 "$TMP_FULLCHAIN_CRT" || return 1
-    sudo mv -f -- "$TMP_FULLCHAIN_CRT" "$DOMAIN_FULLCHAIN_CRT" || return 1
+    _as_root chmod 644 "$TMP_FULLCHAIN_CRT" || return 1
+    _as_root mv -f -- "$TMP_FULLCHAIN_CRT" "$DOMAIN_FULLCHAIN_CRT" || return 1
     if ! "${nginx_command[@]}" -t || ! "${nginx_command[@]}" -s reload; then
         if [ "$had_certificate" -eq 1 ]; then
-            if ! sudo mv -f -- "$work_dir/previous.crt" "$DOMAIN_FULLCHAIN_CRT"; then
+            if ! _as_root mv -f -- "$work_dir/previous.crt" "$DOMAIN_FULLCHAIN_CRT"; then
                 trap - EXIT
                 log "ERROR: Reload and restore failed; recover the previous certificate from $work_dir/previous.crt."
                 return 1
             fi
         else
-            sudo rm -f -- "$DOMAIN_FULLCHAIN_CRT" || return 1
+            _as_root rm -f -- "$DOMAIN_FULLCHAIN_CRT" || return 1
         fi
         log "ERROR: Nginx validation/reload failed; renewal is not complete."
         return 1
@@ -519,8 +550,8 @@ create_ssl() (
     printf -v cron_job '15 3 * * * CRON_EXECUTION=1 bash %q create_ssl %q' "$current_script" "$domain_name"
     [ "$www" -eq 1 ] && cron_job+=" --www"
     cron_job+=" # ccc:ssl ${domain_name}"
-    if ! cron_contents=$(sudo sh -c 'LC_ALL=C crontab -l 2>"$1"' sh "$work_dir/cron.err"); then
-        if ! sudo grep -q '^no crontab for ' "$work_dir/cron.err"; then
+    if ! cron_contents=$(_as_root sh -c 'LC_ALL=C crontab -l 2>"$1"' sh "$work_dir/cron.err"); then
+        if ! _as_root grep -q '^no crontab for ' "$work_dir/cron.err"; then
             log "ERROR: Certificate installed, but the existing crontab could not be read; no cron changes made."
             return 1
         fi
@@ -538,7 +569,7 @@ create_ssl() (
     ') || return 1
     updated_cron="${updated_cron:+${updated_cron}$'\n'}${cron_job}"
     if [ "$updated_cron" != "$cron_contents" ]; then
-        printf '%s\n' "$updated_cron" | sudo crontab - || return 1
+        printf '%s\n' "$updated_cron" | _as_root crontab - || return 1
     fi
     log "Certificate installed and Nginx reloaded. Enable HTTPS: bash \"${current_script}\" enable_https ${domain_name} [--no-redirect]"
 )
@@ -603,10 +634,10 @@ create_proxy(){
     local config_file="/etc/nginx/conf.d/${domain_name}.conf"
     local backup_file=""
     # 先备份，兼容直接在 conf.d 目录中执行；备份不参与 Nginx 配置加载。
-    if sudo test -e "$config_file"; then
-        backup_file=$(sudo mktemp "${config_file}.bak.XXXXXX") || return 1
-        if ! sudo cp -p -- "$config_file" "$backup_file"; then
-            sudo rm -f -- "$backup_file"
+    if _as_root test -e "$config_file"; then
+        backup_file=$(_as_root mktemp "${config_file}.bak.XXXXXX") || return 1
+        if ! _as_root cp -p -- "$config_file" "$backup_file"; then
+            _as_root rm -f -- "$backup_file"
             log "ERROR: Could not back up ${config_file}; no changes made."
             return 1
         fi
@@ -715,35 +746,35 @@ server {
 EOF
     fi
 
-    if ! sudo test "./${domain_name}.conf" -ef "$config_file"; then
-        sudo cp -- "./${domain_name}.conf" "$config_file" || return 1
+    if ! _as_root test "./${domain_name}.conf" -ef "$config_file"; then
+        _as_root cp -- "./${domain_name}.conf" "$config_file" || return 1
     fi
 
     local host_nginx=0 container_nginx=0 validation_failed=0
     # 所有可用实例校验通过后才重载，防止部分实例先加载了待回滚配置。
     if command -v nginx >/dev/null 2>&1; then
         host_nginx=1
-        sudo nginx -t || validation_failed=1
+        _as_root nginx -t || validation_failed=1
     fi
-    if command -v docker >/dev/null 2>&1 && sudo docker ps --format '{{.Names}}' | grep -qx 'nginx1'; then
+    if command -v docker >/dev/null 2>&1 && _as_root docker ps --format '{{.Names}}' | grep -qx 'nginx1'; then
         container_nginx=1
-        sudo docker exec nginx1 nginx -t || validation_failed=1
+        _as_root docker exec nginx1 nginx -t || validation_failed=1
     fi
     if [ "$validation_failed" -eq 1 ]; then
         if [ -n "$backup_file" ]; then
-            if ! sudo cp -p -- "$backup_file" "$config_file"; then
+            if ! _as_root cp -p -- "$backup_file" "$config_file"; then
                 log "ERROR: Nginx validation and restore failed. Restore ${config_file} from ${backup_file} manually."
                 return 1
             fi
-        elif ! sudo rm -f -- "$config_file"; then
+        elif ! _as_root rm -f -- "$config_file"; then
             log "ERROR: Nginx validation failed; remove ${config_file} manually."
             return 1
         fi
         log "ERROR: Nginx validation failed; previous config restored (new config removed on first creation)."
         return 1
     fi
-    if [ "$host_nginx" -eq 1 ]; then sudo nginx -s reload || return 1; fi
-    if [ "$container_nginx" -eq 1 ]; then sudo docker exec nginx1 nginx -s reload || return 1; fi
+    if [ "$host_nginx" -eq 1 ]; then _as_root nginx -s reload || return 1; fi
+    if [ "$container_nginx" -eq 1 ]; then _as_root docker exec nginx1 nginx -s reload || return 1; fi
     return 0
 }
 
@@ -771,21 +802,21 @@ enable_https(){
     local redirect=1
     [ "${2:-}" = "--no-redirect" ] && redirect=0
 
-    if ! sudo test -f "$config_file"; then
+    if ! _as_root test -f "$config_file"; then
         log "ERROR: Config not found: ${config_file}"
         return 1
     fi
-    if ! sudo test -s "$certificate" || ! sudo test -s "$private_key"; then
+    if ! _as_root test -s "$certificate" || ! _as_root test -s "$private_key"; then
         log "ERROR: Certificate or private key missing/empty. Run create_ssl ${domain_name} first."
         return 1
     fi
 
     # 优先使用 deploy_nginx 创建的容器，否则使用宿主机 Nginx。
     local -a nginx_command
-    if command -v docker >/dev/null 2>&1 && sudo docker ps --format '{{.Names}}' 2>/dev/null | grep -qx 'nginx1'; then
-        nginx_command=(sudo docker exec nginx1 nginx)
+    if command -v docker >/dev/null 2>&1 && _as_root docker ps --format '{{.Names}}' 2>/dev/null | grep -qx 'nginx1'; then
+        nginx_command=(_as_root docker exec nginx1 nginx)
     elif command -v nginx >/dev/null 2>&1; then
-        nginx_command=(sudo nginx)
+        nginx_command=(_as_root nginx)
     else
         log "ERROR: No running nginx1 container or host nginx executable found."
         return 1
@@ -796,7 +827,7 @@ enable_https(){
     # 处理 TLS 和完整的三行跳转块；跳转统一放入 location /，保留 HTTP ACME 验证。
     # 兼容旧模板中 server 层的跳转块，并补齐 IPv6 监听。
     # 兼容旧的单 server 模板；双 server 配置必须带主站及 www 标记。
-    if ! sudo awk -v domain="$domain_name" -v redirect="$redirect" '
+    if ! _as_root awk -v domain="$domain_name" -v redirect="$redirect" '
         function clean(line) {
             sub(/^[[:space:]]*#[[:space:]]*/, "", line)
             sub(/^[[:space:]]*/, "", line)
@@ -911,20 +942,20 @@ enable_https(){
     fi
 
     # 备份不以 .conf 结尾，避免被 Nginx 当作站点配置加载。
-    if ! backup_file=$(sudo mktemp "${config_file}.bak.XXXXXX"); then
+    if ! backup_file=$(_as_root mktemp "${config_file}.bak.XXXXXX"); then
         rm -f -- "$temp_file"
         return 1
     fi
-    if ! sudo cp -p -- "$config_file" "$backup_file"; then
+    if ! _as_root cp -p -- "$config_file" "$backup_file"; then
         rm -f -- "$temp_file"
-        sudo rm -f -- "$backup_file"
+        _as_root rm -f -- "$backup_file"
         log "ERROR: Could not back up ${config_file}; no changes made."
         return 1
     fi
 
-    if ! sudo cp -- "$temp_file" "$config_file" || ! "${nginx_command[@]}" -t || ! "${nginx_command[@]}" -s reload; then
+    if ! _as_root cp -- "$temp_file" "$config_file" || ! "${nginx_command[@]}" -t || ! "${nginx_command[@]}" -s reload; then
         rm -f -- "$temp_file"
-        if sudo cp -p -- "$backup_file" "$config_file"; then
+        if _as_root cp -p -- "$backup_file" "$config_file"; then
             log "ERROR: HTTPS activation failed; original config restored from ${backup_file}."
         else
             log "ERROR: HTTPS activation and restore failed. Restore ${config_file} from ${backup_file} manually."
@@ -942,8 +973,8 @@ _deploy_database_container() (
     local password password_temp=""
     trap '[ -z "$password_temp" ] || rm -f -- "$password_temp"' EXIT
 
-    sudo docker info >/dev/null || return 1
-    if sudo docker container inspect "$container" >/dev/null 2>&1; then
+    _as_root docker info >/dev/null || return 1
+    if _as_root docker container inspect "$container" >/dev/null 2>&1; then
         log "ERROR: Container $container already exists; its data and saved password were preserved."
         return 1
     fi
@@ -957,7 +988,7 @@ _deploy_database_container() (
             log "ERROR: $password_file must contain one non-empty password line."
             return 1
         fi
-    elif sudo docker volume inspect "$volume" >/dev/null 2>&1; then
+    elif _as_root docker volume inspect "$volume" >/dev/null 2>&1; then
         log "ERROR: Volume $volume already exists. Restore its original password in $password_file before redeploying."
         return 1
     else
@@ -971,9 +1002,9 @@ _deploy_database_container() (
         fi
     fi
 
-    sudo docker network inspect network1 >/dev/null 2>&1 || sudo docker network create network1 || return 1
-    sudo docker volume create "$volume" >/dev/null || return 1
-    sudo docker run -d --name "$container" --restart=always --network network1 \
+    _as_root docker network inspect network1 >/dev/null 2>&1 || _as_root docker network create network1 || return 1
+    _as_root docker volume create "$volume" >/dev/null || return 1
+    _as_root docker run -d --name "$container" --restart=always --network network1 \
         --env "${password_variable}=${password}" "$@"
 )
 
@@ -1016,8 +1047,8 @@ deploy_mysql(){
     # docker exec -it mysql1 sed -i -E 's/max_connections(\s*)= [0-9]+/max_connections\1= 1000/g' /etc/mysql/my.cnf
     # docker exec -it mysql1 sed -i -E 's/wait_timeout(\s*)= [0-9]+/wait_timeout\1= 86400/g' /etc/mysql/my.cnf
 
-    sudo docker exec mysql1 sed -i -E 's/max_connections(\s*)= [0-9]+/max_connections\1= 1000/g' /etc/mysql/mariadb.conf.d/50-server.cnf || return 1
-    sudo docker exec mysql1 sed -i -E 's/wait_timeout(\s*)= [0-9]+/wait_timeout\1= 86400/g' /etc/mysql/mariadb.conf.d/50-server.cnf
+    _as_root docker exec mysql1 sed -i -E 's/max_connections(\s*)= [0-9]+/max_connections\1= 1000/g' /etc/mysql/mariadb.conf.d/50-server.cnf || return 1
+    _as_root docker exec mysql1 sed -i -E 's/wait_timeout(\s*)= [0-9]+/wait_timeout\1= 86400/g' /etc/mysql/mariadb.conf.d/50-server.cnf
 }
 
 create_database(){
@@ -1067,12 +1098,12 @@ deploy_redis(){
     fi
     
     local port=${1:-6379}
-    sudo docker network inspect network1 >/dev/null 2>&1 || sudo docker network create network1
+    _as_root docker network inspect network1 >/dev/null 2>&1 || _as_root docker network create network1
 
-    sudo mkdir -p /opt/redis1
-    sudo chmod 777 /opt/redis1
+    _as_root mkdir -p /opt/redis1
+    _as_root chmod 777 /opt/redis1
     log "安装 Redis" 
-    sudo docker run -dp "${port}:6379" \
+    _as_root docker run -dp "${port}:6379" \
         --name redis1 \
         --restart=always \
         --network network1 \
@@ -1117,10 +1148,10 @@ deploy_rabbitmq(){
     fi
     
     local port=${1:-5672}
-    sudo docker network inspect network1 >/dev/null 2>&1 || sudo docker network create network1
+    _as_root docker network inspect network1 >/dev/null 2>&1 || _as_root docker network create network1
 
     log "安装 RabbitMQ"
-    sudo docker run -dp "${port}:5672" -p 15672:15672 \
+    _as_root docker run -dp "${port}:5672" -p 15672:15672 \
         --name rabbitmq1 \
         --restart=always \
         --network network1 \
@@ -1133,10 +1164,10 @@ deploy_rabbitmq(){
 
 create_default_vhost(){
     if [ "$1" = "-d" ] || [ "$1" = "--declare" ]; then declare -f ${FUNCNAME}; return; fi
-    sudo mkdir -p /var/www/html
-    sudo touch /var/www/html/index.html
-    sudo chmod 755 /var/www/html/index.html
-    sudo tee /var/www/html/index.html <<EOF >/dev/null
+    _as_root mkdir -p /var/www/html
+    _as_root touch /var/www/html/index.html
+    _as_root chmod 755 /var/www/html/index.html
+    _as_root tee /var/www/html/index.html <<EOF >/dev/null
 <!DOCTYPE html>
 <html lang="zh-Hans">
 <head>
@@ -1151,7 +1182,7 @@ create_default_vhost(){
 </body>
 EOF
 
-    sudo tee /etc/nginx/conf.d/default.conf << 'EOF' >/dev/null
+    _as_root tee /etc/nginx/conf.d/default.conf << 'EOF' >/dev/null
 server {
   listen 80 default_server;
   listen [::]:80 default_server;
@@ -1174,11 +1205,11 @@ deploy_nginx(){
     
     log "安装 Nginx"
     # 修改后的检测逻辑
-    if sudo ss -tulpn | grep -q ':80 '; then
+    if _as_root ss -tulpn | grep -q ':80 '; then
         log "错误: 宿主机 80 端口已被监听（占用），请先停止相关服务后再部署！"
         return 1
     fi
-    sudo docker run -d \
+    _as_root docker run -d \
         --name nginx1 \
         --restart=always \
         --network host \
@@ -1189,7 +1220,7 @@ deploy_nginx(){
         nginx:stable-bullseye
 
     create_default_vhost
-    sudo docker exec nginx1 nginx -t && sudo docker exec nginx1 nginx -s reload
+    _as_root docker exec nginx1 nginx -t && _as_root docker exec nginx1 nginx -s reload
 }
 
 deploy_portainer(){
@@ -1204,8 +1235,8 @@ deploy_portainer(){
 
     local local_port=${1:-9000}
     # https://docs.portainer.io/start/install/server/docker/linux
-    sudo docker volume create portainer_data
-    sudo docker run -d -p "${local_port}:9000" \
+    _as_root docker volume create portainer_data
+    _as_root docker run -d -p "${local_port}:9000" \
         --name portainer1 \
         --restart=always \
         -v /var/run/docker.sock:/var/run/docker.sock \
@@ -1227,9 +1258,9 @@ deploy_wordpress(){
     read -p "是否继续？ (y)" -t 5 answer && [ ! $? -eq 142 ] && [ "$answer" != "y" ] && return
 
     local local_port=${1:-8000}
-    sudo mkdir -p /opt/wordpress1
-    sudo chmod 777 /opt/wordpress1
-    sudo docker run -dp "127.0.0.1:${local_port}:80" \
+    _as_root mkdir -p /opt/wordpress1
+    _as_root chmod 777 /opt/wordpress1
+    _as_root docker run -dp "127.0.0.1:${local_port}:80" \
         --name wordpress1 \
         --restart=always \
         --network network1 \
@@ -1251,14 +1282,14 @@ deploy_gitea(){
 
     local local_port=${1:-3000}
     local ssh_port=${2:-222}
-    sudo docker info >/dev/null || return 1
-    if sudo docker container inspect gitea1 >/dev/null 2>&1; then
+    _as_root docker info >/dev/null || return 1
+    if _as_root docker container inspect gitea1 >/dev/null 2>&1; then
         log "ERROR: gitea1 already exists. Preserve its volumes and follow the README migration steps before recreating it."
         return 1
     fi
     # rootless 镜像固定以 1000:1000 运行，USER_UID/USER_GID 不会更改此用户。
-    sudo install -d -m 0755 -o 1000 -g 1000 /opt/gitea/data /opt/gitea/config || return 1
-    sudo docker run -d \
+    _as_root install -d -m 0755 -o 1000 -g 1000 /opt/gitea/data /opt/gitea/config || return 1
+    _as_root docker run -d \
         --name gitea1 \
         --restart=always \
         -p "127.0.0.1:${local_port}:3000" -p "${ssh_port}:2222" \
@@ -1279,16 +1310,16 @@ install_aria2(){
     if [ "$1" = "-d" ] || [ "$1" = "--declare" ]; then declare -f ${FUNCNAME}; return; fi
     echo -e "\n\n\n------------------------------安装 Aria2------------------------------"
     echo "是否继续？ (y)" && read -t 5 answer && [ ! $? -eq 142 ] && [ "$answer" != "y" ] && return
-    sudo apt -y install aria2 || return 1
-    sudo mkdir -p /etc/aria2/ || return 1
-    sudo touch /etc/aria2/aria2.session || return 1
-    sudo wget -O /etc/aria2/aria2.conf https://1fxdpq.dm.files.1drv.com/y4mIiwJL9lNeIdO8lXxaVlJ8CgaezUd3kIe7r8ZcAFytG78pUdSN0RprxwsYBW87AwMyXDAtEc3mLeTYBWHf_D4ngSWtjlCGvsoyA9YVs5Vs2X5taFFJmyl-5VgrMoj4EIKg0PsNXX-U6WC5INaaAK8fCrltwvj0lM0cRW0CuHSfxyAJZ0HaNph3kBqMCrtTwO5M_XR22RkpTRzolxlli3TxQ || return 1
+    _as_root apt -y install aria2 || return 1
+    _as_root mkdir -p /etc/aria2/ || return 1
+    _as_root touch /etc/aria2/aria2.session || return 1
+    _as_root wget -O /etc/aria2/aria2.conf https://1fxdpq.dm.files.1drv.com/y4mIiwJL9lNeIdO8lXxaVlJ8CgaezUd3kIe7r8ZcAFytG78pUdSN0RprxwsYBW87AwMyXDAtEc3mLeTYBWHf_D4ngSWtjlCGvsoyA9YVs5Vs2X5taFFJmyl-5VgrMoj4EIKg0PsNXX-U6WC5INaaAK8fCrltwvj0lM0cRW0CuHSfxyAJZ0HaNph3kBqMCrtTwO5M_XR22RkpTRzolxlli3TxQ || return 1
 
     echo -e "\n\n\n 使用 systemd 守护 Aria2c RPC Server 进程"
     create_service aria2c "aria2c --conf-path=/etc/aria2/aria2.conf" /etc/aria2/ || return 1
-    sudo systemctl daemon-reload || return 1
-    sudo systemctl enable aria2c || return 1
-    sudo systemctl restart aria2c
+    _as_root systemctl daemon-reload || return 1
+    _as_root systemctl enable aria2c || return 1
+    _as_root systemctl restart aria2c
     # 防火墙需要放行6800
 
 }
@@ -1299,10 +1330,10 @@ install_frp(){
     echo -e "\n\n\n------------------------------安装 Frp------------------------------"
     echo -e "\n\n\n下载 Frp 二进制包"
     wget --no-check-certificate -O "frp_0.58.0_linux_${ARCH}.tar.gz" "https://github.com/fatedier/frp/releases/download/v0.58.0/frp_0.58.0_linux_${ARCH}.tar.gz" || return 1
-    sudo tar xzvf "frp_0.58.0_linux_${ARCH}.tar.gz" -C /usr/local/bin/ || return 1
-    sudo mv "/usr/local/bin/frp_0.58.0_linux_${ARCH}" /usr/local/bin/frp || return 1
+    _as_root tar xzvf "frp_0.58.0_linux_${ARCH}.tar.gz" -C /usr/local/bin/ || return 1
+    _as_root mv "/usr/local/bin/frp_0.58.0_linux_${ARCH}" /usr/local/bin/frp || return 1
 
-    sudo tee /usr/local/bin/frp/frps.ini <<EOF >/dev/null || return 1
+    _as_root tee /usr/local/bin/frp/frps.ini <<EOF >/dev/null || return 1
 [common]
 bind_addr = 0.0.0.0
 bind_port = 7000
@@ -1323,9 +1354,9 @@ install_frps()
 
     echo -e "\n\n\n 使用 systemd 守护 Frps 进程"
     create_service frps "/usr/local/bin/frp/frps -c /usr/local/bin/frp/frps.ini" /usr/local/bin/frp || return 1
-    sudo systemctl daemon-reload || return 1
-    sudo systemctl enable frps || return 1
-    sudo systemctl restart frps
+    _as_root systemctl daemon-reload || return 1
+    _as_root systemctl enable frps || return 1
+    _as_root systemctl restart frps
 }
 
 
@@ -1336,7 +1367,7 @@ install_gost(){
     read -p "是否继续？ (y)" -t 5 answer && [ ! $? -eq 142 ] && [ "$answer" != "y" ] && return
     
     # 更新系统并安装解压工具
-    sudo apt update && sudo apt install -y wget gzip || return 1
+    _as_root apt update && _as_root apt install -y wget gzip || return 1
 
     # 下载最新的 gost 2.11.5 版本（这是最经典的稳定版本）
     wget "https://github.com/ginuerzh/gost/releases/download/v2.11.5/gost-linux-${ARCH}-2.11.5.gz" || return 1
@@ -1347,12 +1378,12 @@ install_gost(){
 
     # 赋予执行权限并移动到系统目录
     chmod +x gost || return 1
-    sudo mv gost /usr/local/bin/ || return 1
+    _as_root mv gost /usr/local/bin/ || return 1
     
     echo -e "\n\n\n 生成配置文件"
-    sudo mkdir -p /etc/gost || return 1
+    _as_root mkdir -p /etc/gost || return 1
     
-    sudo tee /etc/gost/config.json << 'EOF' >/dev/null || return 1
+    _as_root tee /etc/gost/config.json << 'EOF' >/dev/null || return 1
 {
 "Debug": true,
 "Retries": 3,
@@ -1372,9 +1403,9 @@ EOF
     echo -e "\n\n\n 使用 Systemd 配置 Gost 开机自启"
     GOST_BIN=$(which gost || echo "/usr/local/bin/gost")
     create_service "gost" "${GOST_BIN} -C /etc/gost/config.json" "/etc/gost" || return 1
-    sudo systemctl daemon-reload || return 1
-    sudo systemctl enable gost || return 1
-    sudo systemctl start gost || return 1
+    _as_root systemctl daemon-reload || return 1
+    _as_root systemctl enable gost || return 1
+    _as_root systemctl start gost || return 1
     log "Gost 已通过 Systemd 成功启动并设置开机自启"
 }
 
@@ -1411,21 +1442,21 @@ docker_build_run() (
     work_dir=$(mktemp -d "${TMPDIR:-/tmp}/ccc-build.XXXXXX") || return 1
     trap 'rm -rf -- "$work_dir"' EXIT
     git clone -- "$url" "$work_dir/source" || return 1
-    sudo docker build -t "$repo" "$work_dir/source" || return 1
+    _as_root docker build -t "$repo" "$work_dir/source" || return 1
 
     # 克隆和构建成功后才替换旧容器，保留旧镜像供恢复。
-    if sudo docker container inspect "${repo}1" >/dev/null 2>&1; then
-        sudo docker rm -f "${repo}1" || return 1
+    if _as_root docker container inspect "${repo}1" >/dev/null 2>&1; then
+        _as_root docker rm -f "${repo}1" || return 1
     fi
-    sudo docker run -p "$p" --name "${repo}1" "$repo" || return 1
-    sudo docker exec -it "${repo}1" sh
+    _as_root docker run -p "$p" --name "${repo}1" "$repo" || return 1
+    _as_root docker exec -it "${repo}1" sh
 )
 
 deploy_debian() {
     if [ "$1" = "-d" ] || [ "$1" = "--declare" ]; then declare -f ${FUNCNAME}; return; fi
 
     # 创建空的 Debian 容器并保持运行
-    sudo docker run -d --name debian1 --network host debian:bullseye sleep infinity || return 1
+    _as_root docker run -d --name debian1 --network host debian:bullseye sleep infinity || return 1
 
     local commands=$(cat <<EOF
 set -e
@@ -1434,7 +1465,7 @@ apt-get -y install --no-install-recommends wget curl nano micro
 rm -rf /var/lib/apt/lists/*
 EOF
     )
-    sudo docker exec debian1 bash -c "$commands"
+    _as_root docker exec debian1 bash -c "$commands"
 }
 
 deploy_python_app() {
@@ -1465,14 +1496,14 @@ python3 -m pip install -r requirements.txt
 ${command}
 EOF
     )
-    sudo docker run -d -p "${http_port}:8000" \
+    _as_root docker run -d -p "${http_port}:8000" \
         --name "$repo" \
         --restart=always \
         -v "/opt/${repo}:/usr/src/app" \
         -w /usr/src/app \
         -e TZ=Asia/Shanghai \
         python:3.10.11-slim-bullseye bash -c "$commands" || return 1
-    sudo docker logs "$repo"
+    _as_root docker logs "$repo"
 }
 
 deploy_node_app() {
@@ -1502,7 +1533,7 @@ npm install --production --silent
 ${command}
 EOF
 )
-    sudo docker run -d -p "${http_port}:3000" \
+    _as_root docker run -d -p "${http_port}:3000" \
         --name "$repo" \
         --restart=always \
         -v "/opt/${repo}:/usr/src/app" \
@@ -1510,7 +1541,7 @@ EOF
         -e TZ=Asia/Shanghai \
         -e NODE_ENV=production \
         node:lts-bullseye-slim bash -c "$commands" || return 1
-    sudo docker logs "$repo"
+    _as_root docker logs "$repo"
 }
 
 deploy_php_app() {
@@ -1522,10 +1553,10 @@ deploy_php_app() {
 
     local app_name="$1"
     local http_port="$2"
-    sudo docker run -d -p "${http_port}:80" --name "$app_name" -v "/opt/${app_name}:/var/www/html" php:7.4-apache || return 1
+    _as_root docker run -d -p "${http_port}:80" --name "$app_name" -v "/opt/${app_name}:/var/www/html" php:7.4-apache || return 1
     # 容器内站点配置文件 /etc/apache2/sites-available/000-default.conf
     # 在php官方docker镜像中安装扩展
-    sudo docker exec "$app_name" sh -c '
+    _as_root docker exec "$app_name" sh -c '
         set -eu
         installer=$(mktemp)
         trap '\''rm -f -- "$installer"'\'' EXIT
@@ -1545,11 +1576,34 @@ install_fail2ban(){
     echo -e "\n\n\n------------------------------安装 fail2ban------------------------------"
     read -p "是否继续？ (y)" -t 5 answer && [ ! $? -eq 142 ] && [ "$answer" != "y" ] && return
 
-    sudo apt update && sudo apt install -y fail2ban
-    sudo cp /etc/fail2ban/jail.conf /etc/fail2ban/jail.local
-    sudo systemctl enable fail2ban
-    sudo systemctl start fail2ban
-    log "fail2ban 安装完成并已启动，默认已对 sshd 启用保护"
+    _as_root apt-get update && _as_root apt-get install -y fail2ban python3-systemd || return 1
+    # Minimal Ubuntu Server installations may keep SSH logs only in the journal.
+    # Package defaults enable the sshd jail; administrator .local overrides take precedence.
+    local journal_conf=/etc/fail2ban/jail.d/00-ccc-sshd.conf
+    # Older toolkit versions copied the entire package config into jail.local.
+    if _as_root cmp -s /etc/fail2ban/jail.conf /etc/fail2ban/jail.local; then
+        journal_conf=/etc/fail2ban/jail.d/00-ccc-sshd.local
+    fi
+    if [[ ! -e /var/log/auth.log && ! -e $journal_conf ]]; then
+        printf '[sshd]\nbackend = systemd\n' | _as_root install -m 0644 /dev/stdin "$journal_conf" || return 1
+    fi
+    _as_root fail2ban-client -t || return 1
+    _as_root systemctl enable fail2ban || return 1
+    if _as_root systemctl is-active --quiet fail2ban; then
+        _as_root fail2ban-client reload || return 1
+    else
+        _as_root systemctl start fail2ban || return 1
+    fi
+    local attempt
+    for attempt in {1..10}; do
+        if _as_root fail2ban-client status sshd >/dev/null 2>&1; then
+            log "fail2ban 已启动，sshd jail 正在运行。"
+            return 0
+        fi
+        sleep 1
+    done
+    printf 'fail2ban 的 sshd jail 未就绪，请检查 journalctl -u fail2ban。\n' >&2
+    return 1
 }
 
 install_monitoring_tools(){
@@ -1558,7 +1612,7 @@ install_monitoring_tools(){
     echo -e "\n\n\n------------------------------安装系统监控工具 (htop, btop, ncdu)------------------------------"
     read -p "是否继续？ (y)" -t 5 answer && [ ! $? -eq 142 ] && [ "$answer" != "y" ] && return
 
-    sudo apt update && sudo apt install -y htop btop ncdu
+    _as_root apt-get update && _as_root apt-get install -y htop btop ncdu || return 1
     log "系统监控工具 (htop, btop, ncdu) 安装完成！"
 }
 
@@ -1573,7 +1627,7 @@ deploy_netdata(){
     read -p "是否继续？ (y)" -t 5 answer && [ ! $? -eq 142 ] && [ "$answer" != "y" ] && return
 
     local port=${1:-19999}
-    sudo docker run -d --name=netdata1 \
+    _as_root docker run -d --name=netdata1 \
         -p "${port}:19999" \
         --pid=host \
         -v netdataconfig:/etc/netdata \
@@ -1603,8 +1657,8 @@ deploy_adminer(){
     read -p "是否继续？ (y)" -t 5 answer && [ ! $? -eq 142 ] && [ "$answer" != "y" ] && return
 
     local port=${1:-8080}
-    sudo docker network inspect network1 >/dev/null 2>&1 || sudo docker network create network1
-    sudo docker run -d --name adminer1 \
+    _as_root docker network inspect network1 >/dev/null 2>&1 || _as_root docker network create network1
+    _as_root docker run -d --name adminer1 \
         --restart always \
         --network network1 \
         -p "${port}:8080" \
@@ -1627,8 +1681,8 @@ deploy_redis_commander(){
     local redis_port=${3:-6379}
     local redis_pass=${4:-"123qweQ!"}
 
-    sudo docker network inspect network1 >/dev/null 2>&1 || sudo docker network create network1 || return 1
-    sudo docker run -d --name redis-commander1 \
+    _as_root docker network inspect network1 >/dev/null 2>&1 || _as_root docker network create network1 || return 1
+    _as_root docker run -d --name redis-commander1 \
         --restart always \
         --network network1 \
         -p "${port}:8081" \
@@ -1646,7 +1700,7 @@ install_rclone(){
     echo -e "\n\n\n------------------------------安装 Rclone 备份/同步工具------------------------------"
     read -p "是否继续？ (y)" -t 5 answer && [ ! $? -eq 142 ] && [ "$answer" != "y" ] && return
 
-    curl https://rclone.org/install.sh | sudo bash
+    curl https://rclone.org/install.sh | _as_root bash
     log "Rclone 安装完成，请输入 rclone config 配置您的云盘/对象存储"
 }
 
@@ -1663,11 +1717,11 @@ deploy_filebrowser(){
     local port=${1:-8082}
     local root_dir=${2:-"/"}
 
-    sudo mkdir -p /opt/filebrowser
-    sudo touch /opt/filebrowser/filebrowser.db
-    sudo chmod 666 /opt/filebrowser/filebrowser.db
+    _as_root mkdir -p /opt/filebrowser
+    _as_root touch /opt/filebrowser/filebrowser.db
+    _as_root chmod 666 /opt/filebrowser/filebrowser.db
 
-    sudo docker run -d --name filebrowser1 \
+    _as_root docker run -d --name filebrowser1 \
         --restart always \
         -v "${root_dir}:/srv" \
         -v /opt/filebrowser/filebrowser.db:/database/filebrowser.db \
@@ -1697,7 +1751,7 @@ upgrade() (
     local -a privilege=()
     # 用户目录内自行更新；受保护目录或不同属主的文件通过 sudo 保留原属主。
     if [ ! -w "$script_dir" ] || [ ! -x "$script_dir" ] || [ "$ownership" != "$(id -u):$(id -g)" ]; then
-        privilege=(sudo)
+        privilege=(_as_root)
     fi
 
     local tmp_file staged_file=""
@@ -1727,13 +1781,23 @@ upgrade() (
 
 systeminfo()
 {
-    sudo apt -y install lsb-release curl || return 1
-    uname -a && lsb_release -a && lscpu && cat /etc/os-release && hostnamectl && df -h && free -h && timedatectl && curl ipinfo.io
+    uname -a || return 1
+    cat /etc/os-release || return 1
+    if command -v lscpu >/dev/null; then lscpu; fi
+    df -h || return 1
+    if command -v free >/dev/null; then free -h; fi
+    if [[ -d /run/systemd/system ]]; then
+        if command -v hostnamectl >/dev/null; then hostnamectl; fi
+        if command -v timedatectl >/dev/null; then timedatectl; fi
+    fi
+    if command -v curl >/dev/null; then
+        curl -fsS --max-time 5 https://ipinfo.io || printf '公网 IP 信息暂不可用。\n' >&2
+    fi
 }
 
 # 获取函数名
 function_name=${1:-default}
-shift  # 移除第一个参数，剩下的参数会被传递给函数
+if (( $# )); then shift; fi
 
 # 获取可用函数列表
 function_list=$(compgen -A function | grep -v '^_')
@@ -1741,7 +1805,7 @@ function_list=$(compgen -A function | grep -v '^_')
 # 定义在不传入参数时默认执行的函数
 function default()
 {
-    log "Usage: ${FUNCNAME} [function_name] [-h] [arguments]"
+    printf 'Usage: bash %s [function_name] [-h] [arguments]\n' "${0##*/}"
     echo -e "\nAvailable functions:"
     for func in $function_list; do
         echo "  $func"
@@ -1750,4 +1814,7 @@ function default()
 }
 
 # 调用指定的函数，并传递参数
-"$function_name" "$@"
+case "$function_name" in
+    -h|--help) default ;;
+    *) "$function_name" "$@" ;;
+esac

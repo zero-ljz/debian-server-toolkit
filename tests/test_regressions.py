@@ -44,10 +44,9 @@ class RegressionTests(unittest.TestCase):
                             "-subj", "/", "-addext", "subjectAltName=" + domains,
                             "-days", str(days), "-out", str(cls.crypto_root / (name + ".crt"))],
                            check=True, capture_output=True)
-        subprocess.run(["openssl", "x509", "-in", str(cls.crypto_root / "www_new.crt"),
-                        "-signkey", str(cls.crypto_root / "old.key"), "-days", "-1",
-                        "-out", str(cls.crypto_root / "www_expired.crt")],
-                       check=True, capture_output=True)
+        # Fixed validity interval, independent of OpenSSL's handling of negative -days.
+        shutil.copy(Path(__file__).with_name("fixtures") / "expired-www.pem",
+                    cls.crypto_root / "www_expired.crt")
 
     @classmethod
     def tearDownClass(cls):
@@ -82,6 +81,7 @@ class RegressionTests(unittest.TestCase):
         self.save_state()
         # Load definitions only. Never execute the script's command dispatcher.
         shell = '''source "$1"
+_as_root() { sudo "$@"; }  # Route privileged commands to the sandbox even as root.
 log() { printf '%s\\n' "$*"; }
 shift
 "$@"
@@ -818,11 +818,11 @@ shift
         self.run_function("install_gost", success=False)
         self.assertEqual(self.calls("systemctl"), [])
 
-    def test_systeminfo_package_install_uses_sudo_and_stops_on_failure(self):
-        self.state["sudo_fail_command"] = "apt"
-        self.run_function("systeminfo", success=False)
-        self.assertTrue(self.calls("apt")[0]["elevated"])
-        self.assertEqual(self.calls("curl"), [])
+    def test_systeminfo_reports_distribution_without_installing_packages(self):
+        self.state["download_failure"] = True
+        result = self.run_function("systeminfo")
+        self.assertIn("PRETTY_NAME=", result.stdout)
+        self.assertFalse(self.calls("apt") or self.calls("apt-get"))
 
     def prepare_protected_script(self):
         protected = self.root / "protected"
