@@ -155,7 +155,7 @@ bash ccc.sh deploy_gitea 3000 222
 | 容器与数据服务 | `install_docker`、`deploy_mysql`、`deploy_redis`、`deploy_postgres`、`deploy_rabbitmq` |
 | Web 与应用 | `deploy_nginx`、`deploy_wordpress`、`deploy_gitea`、`deploy_python_app`、`deploy_node_app`、`deploy_php_app` |
 | 网络工具 | `install_aria2`、`install_frp`、`install_frps`、`install_gost` |
-| 管理与监控 | `deploy_portainer`、`deploy_netdata`、`deploy_adminer`、`deploy_redis_commander`、`deploy_watchtower`、`deploy_filebrowser` |
+| 管理与监控 | `deploy_portainer`、`deploy_netdata`、`deploy_adminer`、`deploy_redis_commander`、`deploy_filebrowser` |
 
 以脚本不带参数输出的函数列表为准。
 
@@ -164,7 +164,7 @@ bash ccc.sh deploy_gitea 3000 222
 此脚本会执行具有系统级影响的操作，不应在不了解具体函数内容的情况下直接用于生产环境。
 
 - 多数操作使用 `sudo`，会修改 `/etc` 下的配置、systemd 服务、软件源、Swap、SSH、Nginx 和定时任务。
-- 28 处交互读取设置了超时，其中部分逻辑会在约 5 秒无输入后视为继续执行。不要把交互式函数当作可无人值守运行的安全脚本。
+- 27 处交互读取设置了超时，其中部分逻辑会在约 5 秒无输入后视为继续执行。不要把交互式函数当作可无人值守运行的安全脚本。
 - 部署函数可能创建或替换同名 Docker 容器、网络、数据目录和端口映射。
 - Redis、RabbitMQ 等函数包含示例默认密码。公开服务前必须改为独立的强密码，并限制监听地址和防火墙规则。
 - `upgrade` 会替换正在运行的脚本文件。升级前应检查新版本差异，并保留已验证版本。

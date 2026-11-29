@@ -1536,78 +1536,8 @@ deploy_php_app() {
     # download_php_apps /opt/${app_name}
 }
 
-docker_run_app(){
-    if [ "$1" = "-d" ] || [ "$1" = "--declare" ]; then declare -f ${FUNCNAME}; return; fi
-    if [ "$1" = "-h" ] || [ "$1" = "--help" ]; then
-        log "Usage: ${FUNCNAME} [interpreter] [command]..."
-        return
-    fi
-
-    local interpreter=${1:-"python3"}
-    shift 1
-    local command=""
-    
-    if [ "$interpreter" = "python3" ]; then
-        command=${@:-"python3 -m pip install -r requirements.txt && python3 app.py"}
-        # 3.11-alpine3.17
-        sudo docker run -it --rm -p 8000:8000 --name py1 -v "$PWD":/usr/src/myapp -w /usr/src/myapp python:3.10.11-slim-bullseye bash -c "${command}"
-    elif [ "$interpreter" = "python" ]; then
-        command=${@:-"python -m pip install -r requirements.txt && python app.py"}
-        sudo docker run -it --rm -p 8000:8000 --name py1 -v "$PWD":/usr/src/myapp -w /usr/src/myapp python:2.7.18-slim-buster bash -c "${command}"
-    elif [ "$interpreter" = "php" ]; then
-        command=${@:-""}
-        sudo docker run -it --rm -p 8000:80 --name php-httpd1 -v "$PWD":/var/www/html php:7.4-apache ${command}
-    elif [ "$interpreter" = "php-cli" ]; then
-        command=${@:-"php app.php"}
-        sudo docker run -it --rm -p 8000:8000 --name php-cli1 -v "$PWD":/usr/src/myapp -w /usr/src/myapp php:7.4-cli ${command}
-    elif [ "$interpreter" = "node" ]; then
-        command=${@:-"node app.js"}
-        sudo docker run -it --rm -p 8000:8000 --name node1 -v "$PWD":/usr/src/app -w /usr/src/app node:18-bullseye-slim ${command}
-    elif [ "$interpreter" = "ruby" ]; then
-        command=${@:-"ruby app.rb"}
-        sudo docker run -it --rm -p 8000:8000 --name ruby1 -v "$PWD":/usr/src/myapp -w /usr/src/myapp ruby:2.7.2-bullseye ${command}
-    elif [ "$interpreter" = "perl" ]; then
-        command=${@:-"perl app.pl"}
-        sudo docker run -it --rm --name perl1 -v "$PWD":/usr/src/myapp -w /usr/src/myapp perl:5.34.0-bullseye ${command}
-    fi
-}
-
 # nginx 部署静态网站
 # docker run -dp 8080:80 --name web1 --restart=always -v /opt/web1:/usr/share/nginx/html nginx:stable-alpine-slim
-
-function auto_mode(){
-    if [ "$1" = "-d" ] || [ "$1" = "--declare" ]; then declare -f ${FUNCNAME}; return; fi
-    
-    system_init
-    install_supervisor
-    install_docker
-
-    deploy_nginx
-    deploy_mysql
-    deploy_redis
-
-
-    # tinyfilemanager admin/admin@123
-    # docker run -d -v /:/var/www/html/data -p 8020:80 --restart=always --name tinyfilemanager1 tinyfilemanager/tinyfilemanager:master
-
-    # adminer
-    # docker run -d --link mysql1:db --network network1 -p 8021:8080 --restart=always --name adminer1 adminer
-
-    # deploy_portainer 9001
-    # create_proxy docker.iapp.run 9001
-
-    local domain_name=blog.iapp.run
-    local port=8010
-    deploy_wordpress ${port}
-    create_database ${domain_name}
-    create_proxy ${domain_name} ${port}
-    create_ssl ${domain_name}
-
-    # domain_name=a.iapp.run
-    # create_vhost ${domain_name}
-    # create_ssl ${domain_name}
-    # create_database ${domain_name}
-}
 
 install_fail2ban(){
     if [ "$1" = "-d" ] || [ "$1" = "--declare" ]; then declare -f ${FUNCNAME}; return; fi
@@ -1708,21 +1638,6 @@ deploy_redis_commander(){
         -e REDIS_PASSWORD="$redis_pass" \
         rediscommander/redis-commander:latest || return 1
     log "Redis Commander 部署成功，请访问 http://IP:${port}"
-}
-
-deploy_watchtower(){
-    if [ "$1" = "-d" ] || [ "$1" = "--declare" ]; then declare -f ${FUNCNAME}; return; fi
-
-    echo -e "\n\n\n------------------------------部署 Watchtower 容器自动更新工具------------------------------"
-    read -p "是否继续？ (y)" -t 5 answer && [ ! $? -eq 142 ] && [ "$answer" != "y" ] && return
-
-    sudo docker run -d --name watchtower1 \
-        --restart always \
-        -v /var/run/docker.sock:/var/run/docker.sock \
-        containrrr/watchtower \
-        --cleanup \
-        --schedule "0 0 3 * * *"
-    log "Watchtower 部署成功，每日凌晨 3 点会自动检测并更新所有容器的镜像，并清理旧镜像。"
 }
 
 install_rclone(){
