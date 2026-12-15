@@ -207,6 +207,7 @@ class RegressionTests(unittest.TestCase):
         self.assertTrue((self.root / "fs/opt/gitea/data").is_dir())
 
     def test_screego_uses_local_proxy_and_private_owner_credentials(self):
+        self.env.pop("SCREEGO_PASSWORD", None)
         result = self.run_function("deploy_screego", "share.example.com")
         run = next(call["args"] for call in self.calls("docker") if call["args"][0] == "run")
         self.assertEqual(run[run.index("--network") + 1], "host")
@@ -218,23 +219,34 @@ class RegressionTests(unittest.TestCase):
         self.assertIn("create_proxy share.example.com 5050", result.stdout)
         directory = self.root / "fs/opt/screego"
         password = (directory / "password").read_text().strip()
-        self.assertRegex(password, r"^[0-9a-f]{32}$")
+        self.assertEqual(password, "123qweQ!")
+        self.assertIn("公开的默认密码", result.stderr)
         self.assertEqual((directory / "password").stat().st_mode & 0o777, 0o600)
         self.assertRegex((directory / "users").read_text(), r"^admin:\$2b\$12\$.{53}$")
         self.assertNotIn(password, result.stdout + result.stderr + str(self.calls()))
 
     def test_screego_reuses_credentials_after_failure_and_checks_health(self):
+        self.env["SCREEGO_PASSWORD"] = "custom pass!$"
         self.state["run_failure"] = True
         self.run_function("deploy_screego", "share.example.com", success=False)
         self.assertEqual(self.calls("curl"), [])
         directory = self.root / "fs/opt/screego"
         before = {path.name: path.read_bytes() for path in directory.iterdir()}
+        self.assertEqual(before["password"], b"custom pass!$\n")
+        del self.env["SCREEGO_PASSWORD"]
         self.state.update(run_failure=False, health_response="<html>Another service</html>")
         result = self.run_function("deploy_screego", "share.example.com", "5051", success=False, standalone=False)
         self.assertEqual(self.calls("curl")[-1]["args"][-1], "http://127.0.0.1:5051/health")
         self.assertNotIn("已启动", result.stdout)
         self.assertEqual(before, {path.name: path.read_bytes() for path in directory.iterdir()})
         self.assertNotIn(before["password"].decode().strip(), (self.root / "toolkit.log").read_text())
+
+    def test_screego_rejects_passwords_that_would_be_truncated(self):
+        for password in ("first\nsecond", "first\rsecond", "密" * 25):
+            self.env["SCREEGO_PASSWORD"] = password
+            self.run_function("deploy_screego", "share.example.com", success=False)
+        self.assertFalse((self.root / "fs/opt/screego").exists())
+        self.assertFalse(any(call["args"][0] == "run" for call in self.calls("docker")))
 
     def test_screego_failed_credential_install_leaves_no_password_behind(self):
         self.state["sudo_fail_command"] = "install"

@@ -131,19 +131,24 @@ bash ccc.sh upgrade
 
 准备一个直接解析到服务器公网 IP 的域名（不经过 CDN 代理），并在同一台服务器上准备好 Docker 和 Nginx。防火墙和云安全组需放行 TCP 80、443、3478 以及 UDP 3478、50000–50200。Web 端口默认只监听 `127.0.0.1:5050`，无需对外开放。
 
+首次部署的默认账号为 `admin`，密码为 `123qweQ!`。**默认密码公开，知道它的人都能建房并使用服务器带宽。** 公网部署建议在首次运行 `deploy_screego` 前通过 `SCREEGO_PASSWORD` 设置独立密码（单行，最多 72 字节）。已有账号的密码不会随环境变量改变。
+
 将下列域名换成自己的域名。首次部署时，依次启动 Screego、创建反向代理、申请证书并开启 HTTPS。若要更换本机端口，请同时修改前两条命令中的 `5050`。
 
 ```bash
+# 可选，取消下一行注释可用随机密码覆盖默认密码
+# export SCREEGO_PASSWORD="$(openssl rand -hex 16)"
 bash ccc.sh deploy_screego share.example.com 5050
+unset SCREEGO_PASSWORD
 bash ccc.sh create_proxy share.example.com 5050
 bash ccc.sh create_ssl share.example.com
 bash ccc.sh enable_https share.example.com
 sudo cat /opt/screego/password
 ```
 
-打开 `https://share.example.com`，用 `admin` 和上面查到的随机密码登录。建房时选择 TURN 以支持跨网络连接，把房间链接发给朋友即可。持有链接的人可直接加入，请只分享给受邀者。
+打开 `https://share.example.com`，用 `admin` 和上面查到的密码登录。建房时选择 TURN 以支持跨网络连接，把房间链接发给朋友即可。持有链接的人可直接加入，请只分享给受邀者。
 
-`deploy_screego` 使用主机网络运行 `screego1`，通过域名解析 TURN 地址。首次部署用 OpenSSL 和 Perl 生成密码及 bcrypt 哈希。明文密码仅保存在服务器的 `/opt/screego/password`（权限 `0600`），容器只读挂载哈希文件 `/opt/screego/users`。同名容器存在时停止部署，重建时复用这两个文件。容器重启后需重新登录。部署命令仅检查本机服务状态，HTTPS 和公网中继连通性需要另行验证。
+`deploy_screego` 使用主机网络运行 `screego1`，通过域名解析 TURN 地址。首次部署用 OpenSSL 和 Perl 生成带随机盐的 bcrypt 哈希。明文密码保存在服务器的 `/opt/screego/password`（权限 `0600`），容器只读挂载哈希文件 `/opt/screego/users`。同名容器存在时停止部署，重建时复用这两个文件。容器重启后需重新登录。部署命令仅检查本机服务状态，HTTPS 和公网中继连通性需要另行验证。
 
 ## 数据库凭据与重复部署
 

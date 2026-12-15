@@ -1366,7 +1366,7 @@ deploy_nginx(){
         -v /var/ssl:/var/ssl \
         -v /etc/nginx/conf.d:/etc/nginx/conf.d \
         -e TZ=Asia/Shanghai \
-        nginx:stable-bullseye
+        nginx:stable-alpine
 
     create_default_vhost
     "${sudo_cmd[@]}" docker exec nginx1 nginx -t && "${sudo_cmd[@]}" docker exec nginx1 nginx -s reload
@@ -1981,7 +1981,8 @@ deploy_screego() (
     if [[ $domain == -h || $domain == --help ]]; then
         printf '%s\n' "Usage: ${FUNCNAME} domain_name [local_port]" \
             "示例：${FUNCNAME} share.example.com 5050" \
-            "域名须直连服务器。通过本机 HTTPS 反代访问，房主登录后建房，访客凭链接加入。"
+            "域名须直连服务器。通过本机 HTTPS 反代访问，房主登录后建房，访客凭链接加入。" \
+            "首次部署可用环境变量 SCREEGO_PASSWORD 覆盖公开的默认密码。"
         return
     fi
     if (( $# > 2 )) || ! _valid_domain_name "$domain" || [[ $domain != *.* || $domain =~ ^[0-9.]+$ ]] ||
@@ -2007,10 +2008,17 @@ deploy_screego() (
             return 1
         fi
     else
+        password=${SCREEGO_PASSWORD:-'123qweQ!'}
+        if [[ -z ${SCREEGO_PASSWORD:-} ]]; then
+            printf '警告：正在使用公开的默认密码，公网部署建议设置 SCREEGO_PASSWORD。\n' >&2
+        fi
         # 通过标准输入生成 bcrypt 哈希，避免把明文密码传给命令行或 Docker。
-        password=$(openssl rand -hex 16) || return 1
         salt=$(openssl rand -hex 11) || return 1
-        hash=$(perl -e 'chomp(my $pw = <STDIN>); print crypt($pw, "\$2b\$12\$$ARGV[0]")' "$salt" <<< "$password") || return 1
+        hash=$(perl -e '
+            chomp(my $pw = <STDIN>);
+            die "SCREEGO_PASSWORD 必须是单行，最多 72 字节。\n" if !eof(STDIN) || $pw =~ /\r/ || length($pw) > 72;
+            print crypt($pw, "\$2b\$12\$$ARGV[0]")
+        ' "$salt" <<< "$password") || return 1
         if [[ ! $hash =~ ^\$2b\$12\$[./A-Za-z0-9]{53}$ ]]; then
             "$message" "生成 Screego 密码失败，请检查系统是否支持 bcrypt。"
             return 1
