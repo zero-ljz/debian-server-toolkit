@@ -127,6 +127,24 @@ bash ccc.sh upgrade
 
 `upgrade` 会从本仓库 `main` 分支下载最新的 `ccc.sh`，通过非空及 Bash 语法检查后，在脚本所在目录暂存并原子替换。更新保留原文件的属主和权限；目标目录不可写或文件属主不同于当前用户时，会使用 `sudo`。下载、校验或替换失败会返回非零状态，保留原脚本，不报告更新成功。
 
+## Screego 公网屏幕共享
+
+准备一个直接解析到服务器公网 IP 的域名（不经过 CDN 代理），并在同一台服务器上准备好 Docker 和 Nginx。防火墙和云安全组需放行 TCP 80、443、3478 以及 UDP 3478、50000–50200。Web 端口默认只监听 `127.0.0.1:5050`，无需对外开放。
+
+将下列域名换成自己的域名。首次部署时，依次启动 Screego、创建反向代理、申请证书并开启 HTTPS。若要更换本机端口，请同时修改前两条命令中的 `5050`。
+
+```bash
+bash ccc.sh deploy_screego share.example.com 5050
+bash ccc.sh create_proxy share.example.com 5050
+bash ccc.sh create_ssl share.example.com
+bash ccc.sh enable_https share.example.com
+sudo cat /opt/screego/password
+```
+
+打开 `https://share.example.com`，用 `admin` 和上面查到的随机密码登录。建房时选择 TURN 以支持跨网络连接，把房间链接发给朋友即可。持有链接的人可直接加入，请只分享给受邀者。
+
+`deploy_screego` 使用主机网络运行 `screego1`，通过域名解析 TURN 地址。首次部署用 OpenSSL 和 Perl 生成密码及 bcrypt 哈希。明文密码仅保存在服务器的 `/opt/screego/password`（权限 `0600`），容器只读挂载哈希文件 `/opt/screego/users`。同名容器存在时停止部署，重建时复用这两个文件。容器重启后需重新登录。部署命令仅检查本机服务状态，HTTPS 和公网中继连通性需要另行验证。
+
 ## 数据库凭据与重复部署
 
 `deploy_mysql`、`deploy_postgres` 在同名容器存在时退出，不覆盖原密码记录。重建容器时，会复用当前目录中的 `MYSQL_ROOT_PASSWORD.txt`、`PGSQL_ROOT_PASSWORD.txt`。只有全新数据卷且没有密码文件时才生成新密码，以仅当前用户可读写、禁止覆盖已有文件的方式保存，然后才创建数据卷和容器；首次部署失败也保留这份密码，供检查和重试。
@@ -166,7 +184,7 @@ bash ccc.sh deploy_gitea 3000 222
 | 开发环境 | `install_python`、`install_nodejs`、`install_supervisor` |
 | 服务配置 | `create_service`、`create_supervisor`、`create_proxy`、`create_ssl`、`enable_https`、`create_default_vhost` |
 | 容器与数据服务 | `install_docker`、`deploy_mysql`、`deploy_redis`、`deploy_postgres`、`deploy_rabbitmq` |
-| Web 与应用 | `deploy_nginx`、`deploy_wordpress`、`deploy_gitea`、`deploy_python_app`、`deploy_node_app`、`deploy_php_app` |
+| Web 与应用 | `deploy_nginx`、`deploy_wordpress`、`deploy_gitea`、`deploy_screego`、`deploy_python_app`、`deploy_node_app`、`deploy_php_app` |
 | 网络工具 | `install_aria2`、`install_frp`、`install_frps`、`install_gost` |
 | 管理与监控 | `deploy_portainer`、`deploy_netdata`、`deploy_adminer`、`deploy_redis_commander`、`deploy_filebrowser` |
 
@@ -177,7 +195,7 @@ bash ccc.sh deploy_gitea 3000 222
 此脚本会执行具有系统级影响的操作，不应在不了解具体函数内容的情况下直接用于生产环境。
 
 - 多数操作需要管理员权限，会修改 `/etc` 下的配置、systemd 服务、软件源、Swap、SSH、Nginx 和定时任务。
-- 27 处交互读取设置了超时，其中部分逻辑会在约 5 秒无输入后视为继续执行。不要把交互式函数当作可无人值守运行的安全脚本。
+- 28 处交互读取设置了超时，其中部分逻辑会在约 5 秒无输入后视为继续执行。不要把交互式函数当作可无人值守运行的安全脚本。
 - 部署函数可能创建或替换同名 Docker 容器、网络、数据目录和端口映射。
 - Redis、RabbitMQ 等函数包含示例默认密码。公开服务前必须改为独立的强密码，并限制监听地址和防火墙规则。
 - `upgrade` 会替换正在运行的脚本文件。升级前应检查新版本差异，并保留已验证版本。
@@ -197,7 +215,7 @@ python3 -m unittest discover -s tests -v
 
 当前 ShellCheck 仅阻止错误级问题。脚本包含较多历史代码，警告和风格问题应在不改变既有部署行为的前提下逐步处理。
 
-回归测试需要 Linux、Bash、Python 3 和 OpenSSL，使用临时目录及模拟命令检查部署和证书失败路径，不执行真实部署或访问 ACME 服务。安装 Nginx 后，还会在本地临时端口验证 HTTP/HTTPS 的 `www` 跳转、路径和查询参数保留、主站代理及两个域名的 ACME 文件访问；未安装 Nginx 时跳过该项，CI 会安装并运行它。`.gitattributes` 固定 Shell 脚本使用 LF，避免 Windows 检出后在 Linux 上出现 CRLF 语法错误。
+回归测试需要 Linux、Bash、Python 3、Perl 和 OpenSSL，使用临时目录及模拟命令检查部署和证书失败路径，不执行真实部署或访问 ACME 服务。安装 Nginx 后，还会在本地临时端口验证 HTTP/HTTPS 的 `www` 跳转、路径和查询参数保留、主站代理及两个域名的 ACME 文件访问；未安装 Nginx 时跳过该项，CI 会安装并运行它。`.gitattributes` 固定 Shell 脚本使用 LF，避免 Windows 检出后在 Linux 上出现 CRLF 语法错误。
 
 Ubuntu 集成检查在干净的 22.04 和 24.04 amd64 容器中实际安装监控工具、Docker Engine 和 CLI 插件，并以普通用户运行包含本地 Nginx HTTP/TLS 请求的回归测试。可在仓库根目录复现，例如：
 

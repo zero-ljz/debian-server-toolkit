@@ -22,7 +22,7 @@ def record(command, args, elevated=False):
 
 
 def mapped(arg):
-    for prefix in ("/var/ssl", "/var/www/challenges", "/opt/gitea", "/etc/aria2",
+    for prefix in ("/var/ssl", "/var/www/challenges", "/opt", "/etc/aria2",
                    "/etc/gost", "/etc/systemd/system", "/usr/local/bin", "/etc/nginx/conf.d"):
         if arg == prefix or arg.startswith(prefix + "/"):
             return str(ROOT / "fs" / arg.lstrip("/"))
@@ -201,6 +201,9 @@ def main():
                 destination.mkdir()
         return 0
     if command == "curl":
+        if args[-1].startswith("http://127.0.0.1:") and args[-1].endswith("/health"):
+            print(state.get("health_response", '{"status":"up","clients":0}'))
+            return 0
         if state.get("download_failure"):
             return 22
         target = Path(args[args.index("-o") + 1])

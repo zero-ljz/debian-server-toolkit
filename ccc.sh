@@ -1969,6 +1969,80 @@ deploy_filebrowser(){
     "$message" "File Browser 部署成功，请访问 http://IP:${port} (默认用户名/密码: admin/admin)"
 }
 
+deploy_screego() (
+    if [[ ${1:-} == -d || ${1:-} == --declare ]]; then
+        declare -f _valid_domain_name "${FUNCNAME[0]}"
+        return
+    fi
+    local domain=${1:-} port=${2-5050} answer message=echo
+    local -a sudo_cmd=()
+    (( EUID == 0 )) || sudo_cmd=(sudo)
+    declare -F log >/dev/null && message=log
+    if [[ $domain == -h || $domain == --help ]]; then
+        printf '%s\n' "Usage: ${FUNCNAME} domain_name [local_port]" \
+            "示例：${FUNCNAME} share.example.com 5050" \
+            "域名须直连服务器。通过本机 HTTPS 反代访问，房主登录后建房，访客凭链接加入。"
+        return
+    fi
+    if (( $# > 2 )) || ! _valid_domain_name "$domain" || [[ $domain != *.* || $domain =~ ^[0-9.]+$ ]] ||
+        [[ ! $port =~ ^[1-9][0-9]{0,4}$ ]] || (( port > 65535 || port == 3478 )); then
+        printf '请提供有效域名和本机 Web 端口（1–65535，排除 TURN 端口 3478）。用法：%s domain_name [local_port]\n' "${FUNCNAME}" >&2
+        return 1
+    fi
+
+    printf '部署 Screego 屏幕共享，Web 监听 127.0.0.1:%s，TURN 使用 3478 和 UDP 50000–50200。\n' "$port"
+    read -r -t 5 -p '是否继续？ (y)' answer
+    [[ $? == 142 || $answer == y ]] || return 0
+
+    "${sudo_cmd[@]}" docker info >/dev/null || return 1
+    if "${sudo_cmd[@]}" docker container inspect screego1 >/dev/null 2>&1; then
+        "$message" "容器 screego1 已存在，保留原容器和账号。"
+        return 1
+    fi
+
+    local dir=/opt/screego stage password salt hash health
+    if "${sudo_cmd[@]}" test -e "$dir"; then
+        if ! "${sudo_cmd[@]}" test -s "$dir/users" || ! "${sudo_cmd[@]}" test -s "$dir/password"; then
+            "$message" "请先检查 $dir 中的 users 和 password 文件，未覆盖已有配置。"
+            return 1
+        fi
+    else
+        # 通过标准输入生成 bcrypt 哈希，避免把明文密码传给命令行或 Docker。
+        password=$(openssl rand -hex 16) || return 1
+        salt=$(openssl rand -hex 11) || return 1
+        hash=$(perl -e 'chomp(my $pw = <STDIN>); print crypt($pw, "\$2b\$12\$$ARGV[0]")' "$salt" <<< "$password") || return 1
+        if [[ ! $hash =~ ^\$2b\$12\$[./A-Za-z0-9]{53}$ ]]; then
+            "$message" "生成 Screego 密码失败，请检查系统是否支持 bcrypt。"
+            return 1
+        fi
+        stage=$("${sudo_cmd[@]}" mktemp -d "${dir}.XXXXXXXX") || return 1
+        trap '[[ -z $stage ]] || "${sudo_cmd[@]}" rm -rf -- "$stage"' EXIT
+        "${sudo_cmd[@]}" install -m 0600 /dev/stdin "$stage/password" <<< "$password" || return 1
+        # 官方镜像以 UID 1001 运行，只读挂载哈希文件。
+        "${sudo_cmd[@]}" install -m 0400 -o 1001 /dev/stdin "$stage/users" <<< "admin:$hash" || return 1
+        "${sudo_cmd[@]}" mv -T -- "$stage" "$dir" || return 1
+        stage=""
+    fi
+
+    "${sudo_cmd[@]}" docker run -d --name screego1 --restart=always --network host \
+        -e "SCREEGO_EXTERNAL_IP=dns:$domain" \
+        -e "SCREEGO_SERVER_ADDRESS=127.0.0.1:$port" \
+        -e SCREEGO_TRUST_PROXY_HEADERS=true \
+        -e SCREEGO_TURN_PORT_RANGE=50000:50200 \
+        -e SCREEGO_TURN_DENY_PEERS=0.0.0.0/8,10.0.0.0/8,100.64.0.0/10,127.0.0.0/8,169.254.0.0/16,172.16.0.0/12,192.168.0.0/16,::/128,::1/128,fc00::/7,fe80::/10 \
+        -e SCREEGO_AUTH_MODE=all -e SCREEGO_USERS_FILE=/users \
+        -v "$dir/users:/users:ro" ghcr.io/screego/server:1.12.6 || return 1
+    # 主机网络下端口可能已被其他 Web 服务占用，不能只看 HTTP 状态码。
+    if ! health=$(curl -fs --noproxy '*' --retry 4 --retry-connrefused --retry-delay 1 --max-time 3 \
+        "http://127.0.0.1:$port/health") || [[ $health != *'"status":"up"'* || $health != *'"clients":'* ]]; then
+        "$message" "Screego 健康检查失败，请查看 sudo docker logs screego1 并检查端口占用。"
+        return 1
+    fi
+    "$message" "Screego 已启动。房主账号 admin，执行 sudo cat $dir/password 查看密码。"
+    printf '请放行 3478/TCP、3478/UDP 和 50000–50200/UDP。首次配置 HTTPS 后访问 https://%s\n' "$domain"
+    printf 'bash ccc.sh create_proxy %s %s\nbash ccc.sh create_ssl %s\nbash ccc.sh enable_https %s\n' "$domain" "$port" "$domain" "$domain"
+)
+
 upgrade() (
     if [[ ${1:-} == -d || ${1:-} == --declare ]]; then declare -f "${FUNCNAME[0]}"; return; fi
     local message=echo

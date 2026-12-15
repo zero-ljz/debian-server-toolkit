@@ -75,7 +75,7 @@ class RegressionTests(unittest.TestCase):
         for name in ("sudo", "docker", "nginx", "apt", "apt-get", "git", "npm", "python3",
                      "curl", "wget", "systemctl"):
             (self.bin / name).symlink_to(wrapper)
-        for directory in ("fs/etc/systemd/system", "fs/usr/local/bin"):
+        for directory in ("fs/etc/systemd/system", "fs/usr/local/bin", "fs/opt"):
             (self.root / directory).mkdir(parents=True)
         self.env = dict(os.environ, PATH=str(self.bin) + ":" + os.environ["PATH"],
                         CCC_TEST_ROOT=str(self.root), TMPDIR=str(self.root))
@@ -205,6 +205,53 @@ class RegressionTests(unittest.TestCase):
         self.assertIn("/opt/gitea/data:/var/lib/gitea", run)
         self.assertIn("/opt/gitea/config:/etc/gitea", run)
         self.assertTrue((self.root / "fs/opt/gitea/data").is_dir())
+
+    def test_screego_uses_local_proxy_and_private_owner_credentials(self):
+        result = self.run_function("deploy_screego", "share.example.com")
+        run = next(call["args"] for call in self.calls("docker") if call["args"][0] == "run")
+        self.assertEqual(run[run.index("--network") + 1], "host")
+        for arg in ("SCREEGO_EXTERNAL_IP=dns:share.example.com", "SCREEGO_AUTH_MODE=all",
+                    "SCREEGO_SERVER_ADDRESS=127.0.0.1:5050", "SCREEGO_TRUST_PROXY_HEADERS=true",
+                    "SCREEGO_TURN_PORT_RANGE=50000:50200", "SCREEGO_USERS_FILE=/users",
+                    "/opt/screego/users:/users:ro"):
+            self.assertIn(arg, run)
+        self.assertIn("create_proxy share.example.com 5050", result.stdout)
+        directory = self.root / "fs/opt/screego"
+        password = (directory / "password").read_text().strip()
+        self.assertRegex(password, r"^[0-9a-f]{32}$")
+        self.assertEqual((directory / "password").stat().st_mode & 0o777, 0o600)
+        self.assertRegex((directory / "users").read_text(), r"^admin:\$2b\$12\$.{53}$")
+        self.assertNotIn(password, result.stdout + result.stderr + str(self.calls()))
+
+    def test_screego_reuses_credentials_after_failure_and_checks_health(self):
+        self.state["run_failure"] = True
+        self.run_function("deploy_screego", "share.example.com", success=False)
+        self.assertEqual(self.calls("curl"), [])
+        directory = self.root / "fs/opt/screego"
+        before = {path.name: path.read_bytes() for path in directory.iterdir()}
+        self.state.update(run_failure=False, health_response="<html>Another service</html>")
+        result = self.run_function("deploy_screego", "share.example.com", "5051", success=False, standalone=False)
+        self.assertEqual(self.calls("curl")[-1]["args"][-1], "http://127.0.0.1:5051/health")
+        self.assertNotIn("已启动", result.stdout)
+        self.assertEqual(before, {path.name: path.read_bytes() for path in directory.iterdir()})
+        self.assertNotIn(before["password"].decode().strip(), (self.root / "toolkit.log").read_text())
+
+    def test_screego_failed_credential_install_leaves_no_password_behind(self):
+        self.state["sudo_fail_command"] = "install"
+        self.run_function("deploy_screego", "share.example.com", success=False)
+        self.assertEqual(list((self.root / "fs/opt").iterdir()), [])
+        self.assertFalse(any(call["args"][0] == "run" for call in self.calls("docker")))
+
+    def test_screego_rejects_bad_arguments_and_preserves_existing_container(self):
+        self.run_function("deploy_screego", "--help")
+        for args in ((), ("https://example.com",), ("example.com", "3478"),
+                     ("example.com", "0"), ("example.com", "65536"), ("example.com", "80:80")):
+            self.run_function("deploy_screego", *args, success=False)
+        self.assertEqual(self.calls("docker"), [])
+        self.state["containers"] = ["screego1"]
+        self.run_function("deploy_screego", "example.com", success=False)
+        self.assertEqual([call["args"][0] for call in self.calls("docker")], ["info", "container"])
+        self.assertFalse((self.root / "fs/opt/screego").exists())
 
     def test_download_failure_never_executes_acme_or_replaces_certificate(self):
         cert = self.setup_certificate()
